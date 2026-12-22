@@ -5,7 +5,7 @@ CC      ?= cc
 PYTHON  ?= python3
 CFLAGS  ?= -O2 -g
 WARN    ?= -Wall -Wextra -Wno-unused-parameter
-ALL_CFLAGS = $(WARN) -Iinclude -Ibuild $(CFLAGS)
+ALL_CFLAGS = $(WARN) -Iinclude -I$(BUILD) $(CFLAGS)
 LDFLAGS ?=
 
 BUILD   ?= build
