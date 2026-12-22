@@ -47,7 +47,7 @@ jobs:
       - name: Install cross toolchain and QEMU
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq gcc-aarch64-linux-gnu qemu-user-static
+          sudo apt-get install -y -qq gcc-aarch64-linux-gnu qemu-user
 
       - name: Build for aarch64
         run: make CC=aarch64-linux-gnu-gcc BUILD=build-arm64
@@ -55,7 +55,7 @@ jobs:
       - name: Run tests under QEMU (interpreter + ARM64 JIT)
         env:
           CYAN_BIN: build-arm64
-          CYAN_RUNNER: qemu-aarch64-static -L /usr/aarch64-linux-gnu
+          CYAN_RUNNER: qemu-aarch64 -L /usr/aarch64-linux-gnu
           CYAN_NO_AOT: "1"
         run: bash tests/run_tests.sh
 
