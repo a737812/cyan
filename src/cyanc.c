@@ -413,8 +413,8 @@ static void expect(const char *s) {
 /* ---------------- types & symbols ---------------- */
 enum { TY_INT = 1, TY_STR = 2, TY_VOID = 3, TY_SARR = 4 }; /* TY_SARR = array of strings */
 
-typedef struct { char name[64]; int type; int slot; } Local;
-typedef struct { char name[64]; int type; int idx; } Global;
+typedef struct { char name[64]; int type; int slot; int is_const; } Local;
+typedef struct { char name[64]; int type; int idx; int is_const; } Global;
 typedef struct {
     char name[64]; int nparams; int nlocals; int defined; int rettype;
     uint8_t *code; uint32_t len, cap;
@@ -509,6 +509,10 @@ static const Builtin builtins[] = {
     { "getenv",     NAT_GETENV,     1, TY_STR,  {TY_STR} },
     { "arg_count",  NAT_ARG_COUNT,  0, TY_INT,  {0} },
     { "arg_get",    NAT_ARG_GET,    1, TY_STR,  {TY_INT} },
+    { "str_append", NAT_STR_APPEND, 2, TY_STR,  {TY_STR, TY_STR} },
+    { "str_copy",   NAT_STR_COPY,   1, TY_STR,  {TY_STR} },
+    { "eof",        NAT_EOF,        0, TY_INT,  {0} },
+    { "file_exists",NAT_FILE_EXISTS,1, TY_INT,  {TY_STR} },
     { NULL, 0, 0, 0, {0} }
 };
 
@@ -556,6 +560,13 @@ static int var_type_of(const char *nm) {
     if (li >= 0) return locals[li].type;
     int gi = find_global(nm);
     if (gi >= 0) return globals[gi].type;
+    return 0;
+}
+static int var_is_const(const char *nm) {
+    int li = find_local(nm);
+    if (li >= 0) return locals[li].is_const;
+    int gi = find_global(nm);
+    if (gi >= 0) return globals[gi].is_const;
     return 0;
 }
 static void var_store(const char *nm) {
@@ -869,8 +880,10 @@ static int parse_cond(int *t) {
 static int parse_expr(int *t) { return parse_cond(t); }
 
 /* ---------------- statements ---------------- */
+static int g_type_const = 0;
 static int parse_type(void) {
-    if (is_kw("const")) next();
+    g_type_const = 0;
+    if (is_kw("const")) { g_type_const = 1; next(); }
     if (is_kw("int") || is_kw("bool")) { next(); return TY_INT; }
     if (is_kw("string")) { next(); return TY_STR; }
     if (is_kw("strings")) { next(); return TY_SARR; }
@@ -889,6 +902,7 @@ static void parse_decl(void) {
         strncpy(name, cur()->text, 63); name[63] = 0;
         next();
         int slot = add_local(name, ty, line);
+        if (g_type_const) locals[slot].is_const = 1;
         if (is_p("[")) {
             if (ty == TY_SARR) die(line, "strings variable '%s' cannot be sized with []", name);
             next();
@@ -923,7 +937,7 @@ static int is_compound_op(const char *s) {
 }
 static void emit_compound(const char *op, int lt, int rt, int line) {
     if (strcmp(op, "+=") == 0 && lt == TY_STR && rt == TY_STR) {
-        emit1(OP_CALLN); emit32((uint32_t)NAT_STR_CONCAT); return;
+        emit1(OP_CALLN); emit32((uint32_t)NAT_STR_APPEND); return;
     }
     if (lt == TY_STR || lt == TY_SARR || rt == TY_STR || rt == TY_SARR)
         die(line, "operator '%s' cannot be applied to %s and %s", op, tyname(lt), tyname(rt));
@@ -957,6 +971,7 @@ static int scan_matching(int open_pos) {
 }
 
 static void emit_incdec(const char *nm, int dec, int line, int consume_postfix) {
+    if (var_is_const(nm)) die(line, "cannot modify const variable '%s'", nm);
     if (is_p("[")) {
         next();
         int it;
@@ -1022,6 +1037,7 @@ static int try_parse_assign(void) {
         int ln = cur()->line;
         snprintf(nm, sizeof(nm), "%.63s", cur()->text);
         const char *op = p1->text;
+        if (var_is_const(nm)) die(ln, "cannot assign to const variable '%s'", nm);
         next(); next();
         if (strcmp(op, "=") == 0) {
             int vt;
@@ -1063,6 +1079,7 @@ static int try_parse_assign(void) {
         char nm[64];
         int ln = cur()->line;
         snprintf(nm, sizeof(nm), "%.63s", cur()->text);
+        if (var_is_const(nm)) die(ln, "cannot modify const variable '%s'", nm);
         if (is_postfix) {
             int dec = nx->text[0] == '-';
             next(); /* ident; cur is now '[' */
@@ -1374,17 +1391,32 @@ static void parse_function(int rettype) {
     nlocals = 0;
     int nparams = 0;
     if (!is_p(")")) {
-        for (;;) {
-            int ty = parse_type();
-            if (cur()->kind != TK_IDENT) die(cur()->line, "expected parameter name");
-            char pn[64];
-            strncpy(pn, cur()->text, 63); pn[63] = 0;
-            next();
-            int slot = add_local(pn, ty, line);
-            if (slot != nparams) die(line, "internal param slot mismatch");
-            nparams++;
-            if (is_p(",")) { next(); continue; }
-            break;
+        if (is_kw("void") && peek(1)->kind == TK_PUNCT && strcmp(peek(1)->text, ")") == 0) {
+            next(); /* `f(void)` = no parameters */
+        } else {
+            for (;;) {
+                int ty = parse_type();
+                if (cur()->kind != TK_IDENT) die(cur()->line, "expected parameter name");
+                char pn[64];
+                snprintf(pn, sizeof(pn), "%.63s", cur()->text);
+                next();
+                /* C-style array parameter: `int a[]` or `int a[N]` passes the
+                 * array handle; a `string a[]` parameter is a strings array. */
+                if (is_p("[")) {
+                    next();
+                    if (!is_p("]")) {
+                        if (cur()->kind != TK_NUM) die(line, "expected ']' or array size in parameter '%s'", pn);
+                        next();
+                    }
+                    expect("]");
+                    if (ty == TY_STR) ty = TY_SARR;
+                }
+                int slot = add_local(pn, ty, line);
+                if (slot != nparams) die(line, "internal param slot mismatch");
+                nparams++;
+                if (is_p(",")) { next(); continue; }
+                break;
+            }
         }
     }
     expect(")");
@@ -1420,6 +1452,7 @@ static void parse_global(int ty) {
         snprintf(globals[nglob].name, sizeof(globals[nglob].name), "%s", name);
         globals[nglob].type = TY_INT;
         globals[nglob].idx = nglob;
+        globals[nglob].is_const = g_type_const;
         int gidx = nglob++;
         GInit gi; memset(&gi, 0, sizeof(gi));
         gi.gidx = gidx; gi.type = TY_INT; gi.alen = alen;
@@ -1431,6 +1464,7 @@ static void parse_global(int ty) {
     snprintf(globals[nglob].name, sizeof(globals[nglob].name), "%s", name);
     globals[nglob].type = ty;
     globals[nglob].idx = nglob;
+    globals[nglob].is_const = g_type_const;
     int gidx = nglob++;
     if (is_p("=")) {
         next();

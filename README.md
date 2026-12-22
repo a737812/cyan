@@ -20,16 +20,19 @@ Hello, Cyan!
 ## 特性
 
 - **极简工具链**：只有 C 编译器 + `make`，没有外部依赖（连 AOT 运行时都内嵌在 `cyanaot` 里）
-- **三种执行后端一致性**：解释器 / JIT / AOT 由同一套测试逐字节比对输出
-- **完整的数据模型**：`int`（64 位）、`string`、`strings`（字符串数组）、`int a[N]`、`bool`，全局变量与数组
+- **三种执行后端一致性**：解释器 / JIT / AOT 由同一套测试逐字节比对输出（含 trap 行为与退出码）
+- **确定的失败语义**：除零、取模零、数组越界、递归过深统一为 `cyan: runtime error: ...` + 退出码 70，
+  三后端一致；递归上限 2000 帧，帧放在堆上，不会栈溢出段错误
+- **完整的数据模型**：`int`（64 位）、`string`（共享可变缓冲区，`+=` 原地追加摊还 O(1)、`+` 新建、`str_copy` 独立副本）、
+  `strings`（字符串数组）、`int a[N]`、`bool`、`const`（强制只读），全局变量与数组，C 风格数组形参 `int a[]`
 - **现代控制流**：`if/else`、`while`、`for`、`do..while`、`switch/case/default`（含贯穿与 `break`/`continue`）、
   三元 `?:`、`break`/`continue`、递归
 - **表达式**：全部 C 优先级算术/位运算/比较/逻辑运算（`&&` `||` 短路）、复合赋值
   `+= -= *= /= %= &= |= ^= <<= >>=`、前后缀 `++`/`--`、字符字面量 `'A'`、`\xHH` 转义
 - **字符串友好**：`+` 拼接、`==` 比较、`+=` 追加，`str_find/str_replace/str_split/str_upper/str_lower/str_trim/...`
 - **预处理器**：`#include "file"`、`#define NAME VALUE`、`#undef`、`#error`，带精确的 `file:line` 诊断
-- **标准内建库**：字符串、数学（`abs/min/max/pow_i/isqrt/gcd`）、文件（`file_read/file_write`）、
-  参数（`arg_count/arg_get`）、`read_line`、`time_ms`、`rand`、`getenv`、`exit`
+- **标准内建库**：字符串、数学（`abs/min/max/pow_i/isqrt/gcd`）、文件（`file_read/file_write/file_exists`）、
+  参数（`arg_count/arg_get`）、`read_line`/`eof`、`time_ms`、`rand`、`getenv`、`exit`
 - **清晰的字节码**：35 条指令、单字节操作码 + 小端操作数，`cyanvm --dis` 可反汇编
 - **健壮的加载器**：越界/截断/魔数校验，VM 栈溢出保护，除零安全
 
@@ -117,7 +120,8 @@ tools/      gen_embed.py（把运行时内嵌进 cyanaot）
 
 1. 对 `tests/cases/*.cy` 逐一编译，分别在**解释器**、**JIT**、**AOT** 三种后端运行并比对期望输出；
 2. 检查 `tests/errors/*.cy` 的诊断信息（`file:line: error: ...`）；
-3. 校验字节码加载器拒绝截断/错误魔数的文件。
+3. 对 `tests/traps/*.cy` 校验三个后端都以退出码 70 终止并输出同一条 runtime error；
+4. 校验字节码汇编器与字节码加载器（拒绝截断/错误魔数的文件）。
 4. CI 还会交叉编译 AArch64 并用 QEMU 跑同一套测试（覆盖 ARM64 JIT 后端）。
 
 ## 许可

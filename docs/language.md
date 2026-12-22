@@ -38,7 +38,7 @@ Cyan 是静态类型、面向过程的编译型语言：源码（`.cy`）由 `cy
 |---|---|
 | `int` | 64 位有符号整数（`OP_PUSH` 压入的立即数为 i32） |
 | `bool` | `int` 的别名；`true` = 1，`false` = 0 |
-| `string` | 不可变的堆字符串句柄，支持 `+`、`+=`、`==`、`!=` |
+| `string` | 共享、**可变**的堆字符串缓冲区句柄：`+=` 原地追加（摊还 O(1)），`+` 新建字符串，`==`/`!=` 按内容比较；赋值共享同一缓冲区，需要独立副本用 `str_copy(s)` |
 | `strings` | 字符串数组（由 `str_split` 返回，`a[i]` 的类型是 `string`） |
 | `int name[N]` | 局部/全局整数数组，长度 `N` 为编译期常量；`arr_len(a)` 取长度，越界读写安全（读得 0，写忽略） |
 | `string name[N]` | 局部字符串数组（类型记为 `strings`，`a[i]` 为 `string`） |
@@ -100,8 +100,9 @@ x++;  ++x;  x--;  --x;  a[i]++;  ++a[i];  ...
 ## 6. 赋值与自增
 
 - 简单赋值要求两侧类型一致（`strings` 与 `string` 之间在取用 `str_split` 结果时允许自动切换）。
+- `const` 变量（局部或全局）只允许初始化，之后再赋值 / 复合赋值 / `++` / `--` 都会编译报错。
 - 复合赋值：`+= -= *= /= %= &= |= ^= <<= >>=`；
-  `string += string` 表示字符串拼接；其余运算只接受整数。
+  `string += string` 原地追加（`str_append` 语义，别名可见，摊还 O(1)）；其余运算只接受整数。
 - 自增/自减：`x++`、`++x`、`x--`、`--x`，可作用于变量与数组元素（`a[i]++`）；
   它们只作为语句与 `for` 步进表达式使用，不参与一般表达式求值。
 
@@ -109,16 +110,18 @@ x++;  ++x;  x--;  --x;  a[i]++;  ++a[i];  ...
 
 ```c
 int add(int a, int b) { return a + b; }
-void hello() { print("hi"); }
+void hello(void) { print("hi"); }
 bool is_even(int n) { return n % 2 == 0; }
+int sum(int a[], int n) { /* 数组形参：int a[] 或 int a[N] 均可 */ }
+int total(string names[], int n) { /* string a[] 形参是 strings 数组 */ }
 ```
 
 - 函数可先调用后定义（支持相互递归）。
 - 参数按声明顺序传入，编译期检查参数个数；没有重载与可变参数。
 - 未写 `return` 的函数返回值默认为 0。
 - 必须定义 `main`；程序的返回值是 `main` 的低 8 位。
-- 数组作为参数：把数组传给声明为 `int` 的参数（数组在值层面就是整数句柄），函数内用 `a[i]` 访问；
-  字符串数组可以传给 `strings` 或 `int` 形参。
+- 数组形参：`int a[]` / `int a[N]`（数组句柄，`a[i]` 为 `int`）、`string a[]`（`strings` 数组，`a[i]` 为 `string`）；
+  也支持 C 风格空参数表 `f(void)`。
 
 ## 8. 内建函数
 
@@ -129,7 +132,8 @@ bool is_even(int n) { return n % 2 == 0; }
 |---|---|---|
 | `print_int(x)` / `print_str(s)` | int | 打印整数/字符串并换行（返回 0） |
 | `puts(s)` | int | 打印字符串，不换行 |
-| `read_line()` | string | 从标准输入读一行（去掉行尾换行；EOF 返回空串） |
+| `read_line()` | string | 从标准输入读一行（去掉行尾换行；EOF 返回空串并置 `eof()` 为 1） |
+| `eof()` | int | 最近一次 `read_line()` 是否已到输入末尾（区分 EOF 与空行） |
 | `str_len(s)` | int | 字节长度 |
 | `str_concat(a, b)` | string | 拼接（等价于 `a + b`） |
 | `str_eq(a, b)` | int | 相等返回 1 |
@@ -138,6 +142,8 @@ bool is_even(int n) { return n % 2 == 0; }
 | `str_find(s, needle)` | int | 首次出现下标，未找到为 -1；空串返回 0 |
 | `str_upper(s)` / `str_lower(s)` | string | ASCII 大小写转换 |
 | `str_replace(s, from, to)` | string | 替换所有出现 |
+| `str_append(a, b)` | string | 原地把 `b` 追加到 `a` 并返回 `a`（`a += b` 的等价调用；摊还 O(1)） |
+| `str_copy(s)` | string | 返回一份独立副本（之后对原串的追加不影响副本） |
 | `str_trim(s)` | string | 去掉首尾空白 |
 | `str_split(s, sep)` | strings | 按分隔符切分（`sep` 为空串时按字符切分） |
 | `char_at(s, i)` | int | 第 i 个字节的字符码，越界返回 -1 |
@@ -153,18 +159,25 @@ bool is_even(int n) { return n % 2 == 0; }
 | `rand()` | int | 伪随机数 0..32767 |
 | `sleep_ms(ms)` | int | 睡眠毫秒 |
 | `exit(code)` | — | 立即退出（低 8 位为状态码） |
-| `file_read(path)` | string | 读整个文件（上限 4 MiB；失败返回空串） |
+| `file_read(path)` | string | 读整个文件（上限 256 MiB，超出为运行时错误；打开失败返回空串） |
 | `file_write(path, data)` | int | 写文件（成功 1，失败 0） |
+| `file_exists(path)` | int | 文件是否存在且可读 |
 | `getenv(name)` | string | 环境变量（未设置返回空串） |
 | `arg_count()` | int | 命令行参数个数（不含程序本身） |
 | `arg_get(i)` | string | 第 i 个命令行参数（越界返回空串） |
 
 ## 9. 语义细节
 
-- 整数运算回绕（补码），`div`/`mod` 除零结果为 0。
-- 数组越界：读返回 0，写被忽略；`arr_len` 对空/非法句柄返回 0。
+- 整数运算回绕（补码）。`INT64_MIN / -1` 回绕为 `INT64_MIN`，`INT64_MIN % -1` 为 0（三后端一致）。
+- **运行时错误（trap）**：三个后端行为一致——把 `cyan: runtime error: <原因>` 打印到 stderr 并以退出码 **70** 终止：
+  - 除以零 / 取模零：`division by zero` / `modulo by zero`
+  - 数组越界（读或写，含负下标）：`array index out of bounds`
+  - 递归过深：`stack overflow (recursion too deep)`
+  - 负长度新建数组、文件过大（> 256 MiB）等
+- 递归深度上限 2000 帧（含入口 `__init__`/`main` 两帧，即用户递归约 1997 层）。解释器 / JIT 的栈帧在堆上按深度分配，
+  AOT 程序按最坏帧大小自动下调上限，因此三个后端都是干净地 trap 而不会段错误。
+- 字符串是共享可变缓冲区，内存不回收（进程退出时释放）；`+=` 的原地追加使循环拼接为摊还 O(1)，不再 O(n²)。
 - 栈式求值：函数调用参数按从左到右压栈；最多 256 个局部槽位（含编译器临时槽）。
-- 递归深度上限由执行后端限制（解释器默认 2000 层，会报错退出）。
 - 局部变量在同一函数内共享作用域（块不引入新的作用域；重复声明沿用第一个槽位）。
 
 ## 10. 编译器限制

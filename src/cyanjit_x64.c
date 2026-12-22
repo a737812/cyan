@@ -48,7 +48,7 @@ static uint8_t *g_state;    /* 0 = not tried, 1 = ok, 2 = failed */
 
 /* ---- C helpers called from JIT code ---- */
 static int64_t jit_divmod(int64_t a, int64_t b, int64_t mod) {
-    if (!b) return 0;
+    if (!b) cyanrt_trap(mod ? "modulo by zero" : "division by zero");
     if (b == -1 && a == INT64_MIN) return mod ? 0 : INT64_MIN;
     return mod ? a % b : a / b;
 }
@@ -632,18 +632,28 @@ static JitFn get_fn(uint32_t fidx) {
     return f;
 }
 
+#define JIT_FRAME (JVM_LOCALS + JVM_STACK)
+/* Frames are heap-allocated per recursion depth (10 KiB each): keeping them on
+ * the C stack would overflow long before JVM_MAX_DEPTH is reached. */
+static int64_t *g_jit_frames = NULL;
+
 static int64_t jit_call_func(uint32_t fidx, const int64_t *args) {
     if (fidx >= g_p->nfunc) { fprintf(stderr, "cyanvm: bad function index %u\n", fidx); return 0; }
-    if (g_depth >= JVM_MAX_DEPTH) { fprintf(stderr, "cyanvm: stack overflow (recursion too deep)\n"); _exit(70); }
+    if (g_depth >= JVM_MAX_DEPTH) cyanrt_trap("stack overflow (recursion too deep)");
     JitFn f = get_fn(fidx);
     if (!f) {
         if (g_interp) return g_interp(fidx, args);
         return 0;
     }
+    if (!g_jit_frames) {
+        g_jit_frames = (int64_t *)calloc((size_t)JVM_MAX_DEPTH * JIT_FRAME, sizeof(int64_t));
+        if (!g_jit_frames) { fprintf(stderr, "cyanvm: out of memory\n"); _exit(127); }
+    }
     g_depth++;
-    int64_t locals[JVM_LOCALS];
-    int64_t st[JVM_STACK];
-    memset(locals, 0, sizeof(locals));
+    int64_t *frame = g_jit_frames + (size_t)(g_depth - 1) * JIT_FRAME;
+    int64_t *locals = frame;
+    int64_t *st = frame + JVM_LOCALS;
+    memset(locals, 0, sizeof(int64_t) * JVM_LOCALS);
     JitCtx ctx;
     ctx.locals = locals;
     ctx.st = st;

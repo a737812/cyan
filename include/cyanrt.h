@@ -14,7 +14,7 @@ enum {
     NAT_PUTS = 3,         /* puts(s)                  -> 0   (no trailing newline) */
     NAT_READ_LINE = 4,    /* read_line()              -> str */
     NAT_STR_LEN = 5,      /* str_len(s)               -> int */
-    NAT_STR_CONCAT = 6,   /* str_concat(a, b)         -> str */
+    NAT_STR_CONCAT = 6,   /* str_concat(a, b)         -> str (new string) */
     NAT_STR_EQ = 7,       /* str_eq(a, b)             -> int */
     NAT_STR_CMP = 8,      /* str_cmp(a, b)            -> -1/0/1 */
     NAT_STR_SUB = 9,      /* str_sub(s, pos, len)     -> str */
@@ -43,7 +43,11 @@ enum {
     NAT_GETENV = 32,      /* getenv(name)             -> str ("" if unset) */
     NAT_ARG_COUNT = 33,   /* arg_count()              -> int */
     NAT_ARG_GET = 34,     /* arg_get(i)               -> str */
-    NAT_COUNT = 35
+    NAT_STR_APPEND = 35,  /* str_append(a, b)         -> a, appended IN PLACE */
+    NAT_STR_COPY = 36,    /* str_copy(s)              -> str (independent copy) */
+    NAT_EOF = 37,         /* eof()                    -> int (last read_line hit EOF) */
+    NAT_FILE_EXISTS = 38, /* file_exists(path)        -> int */
+    NAT_COUNT = 39
 };
 
 /* Arity of each native, indexed by NAT_*. */
@@ -54,8 +58,19 @@ int64_t *rt_newarr(int64_t n);
 int64_t rt_arr_get(const int64_t *a, int64_t i);
 void rt_arr_set(int64_t *a, int64_t i, int64_t v);
 int64_t rt_arr_len(const int64_t *a);
-char *rt_str_concat(const char *a, const char *b);
-int64_t rt_str_eq(const char *a, const char *b);
+
+/* String helpers.  A string value is a 64-bit handle to a shared, mutable
+ * byte buffer (mutable strings: `+=` / str_append modify the buffer in place,
+ * which is amortised O(1) and visible through every alias; use str_copy for
+ * an independent copy). */
+int64_t rt_str_from_literal(const char *cstr);
+int64_t rt_str_concat(int64_t a, int64_t b);
+int64_t rt_str_eq(int64_t a, int64_t b);
+
+/* Fatal runtime error: prints "cyan: runtime error: <msg>" to stderr and
+ * exits with status 70.  Used for division/modulo by zero, out-of-range
+ * array access and recursion overflow — identically on all backends. */
+void cyanrt_trap(const char *msg);
 
 /* Unified native dispatcher (argv[0] = "cyan") */
 int64_t cyanrt_native(int idx, const int64_t *args, int argc);

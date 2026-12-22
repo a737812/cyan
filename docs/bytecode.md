@@ -8,7 +8,8 @@ Cyan 程序以 `.cyb` 文件分发，由 `cyanvm`（解释器 / JIT）执行，�
 运行时所有值统一为 64 位有符号整数：
 
 - `int`：整数
-- `string`：`char*` 指针（堆上分配，长度以 NUL 结尾，运行时从不释放）
+- `string`：指向运行时 `CStr` 对象的句柄（`{len, cap, char *data}`，数据以 NUL 结尾）。字符串是共享、可变的；
+  常量池中的原始字节在程序启动时由运行时包装成 `CStr` 句柄（`rt_str_from_literal`），`pushs` 压入的是句柄
 - `array`：`int64*` 指针，元素前面一个槽位存长度（`arr[-1] == len`），元素为 `int64`
 - `strings`：字符串数组，即元素为字符串指针的 `array`
 - 类型由编译器静态跟踪，运行时不做动态类型检查
@@ -55,8 +56,8 @@ Cyan 程序以 `.cyb` 文件分发，由 `cyanvm`（解释器 / JIT）执行，�
 | 0x10 | `add` | | b=pop, a=pop, push(a+b)（回绕） |
 | 0x11 | `sub` | | a-b（回绕） |
 | 0x12 | `mul` | | a*b（回绕） |
-| 0x13 | `div` | | a/b（除零→0，向零取整） |
-| 0x14 | `mod` | | a%b（除零→0） |
+| 0x13 | `div` | | a/b（向零取整；除零 trap；`INT64_MIN/-1` 回绕为 `INT64_MIN`） |
+| 0x14 | `mod` | | a%b（除零 trap；`INT64_MIN%-1` 为 0） |
 | 0x15 | `neg` | | -a（回绕） |
 | 0x16 | `band` | | a&b |
 | 0x17 | `bor` | | a\|b |
@@ -78,12 +79,13 @@ Cyan 程序以 `.cyb` 文件分发，由 `cyanvm`（解释器 / JIT）执行，�
 | 0x31 | `calln nidx` | u32 | 调用原生函数（见 §4）：弹出 `cyanrt_argc[nidx]` 个参数并压入返回值 |
 | 0x32 | `ret` | | 弹出栈顶作为返回值并返回（栈空返回 0） |
 | 0x40 | `newarr` | | pop 长度 n → push 新数组（元素清零） |
-| 0x41 | `aload` | | pop 下标 i, pop 数组 a → push a[i]（越界得 0） |
-| 0x42 | `astore` | | pop 值 v, pop 下标 i, pop 数组 a → a[i]=v（越界忽略） |
+| 0x41 | `aload` | | pop 下标 i, pop 数组 a → push a[i]（越界 trap） |
+| 0x42 | `astore` | | pop 值 v, pop 下标 i, pop 数组 a → a[i]=v（越界 trap） |
 | 0x43 | `alen` | | pop 数组 a → push 长度 |
 | 0x50 | `halt` | | 结束程序（返回 0） |
 
-比较指令把布尔结果规范化为 0/1。所有整数运算都是回绕的，不产生陷阱（除零 / 越界都被定义为安全值）。
+比较指令把布尔结果规范化为 0/1。整数运算回绕；除零、取模零、数组越界、递归溢出都是 **runtime trap**：
+向 stderr 输出 `cyan: runtime error: <msg>` 并以退出码 70 结束（解释器 / JIT / AOT 完全一致）。
 
 ### 汇编语法（`cyanas`）
 
@@ -144,8 +146,12 @@ Cyan 程序以 `.cyb` 文件分发，由 `cyanvm`（解释器 / JIT）执行，�
 | 32 | `getenv` | 1 | string |
 | 33 | `arg_count` | 0 | int |
 | 34 | `arg_get` | 1 | string |
+| 35 | `str_append` | 2 | string（原地追加，返回第一个参数） |
+| 36 | `str_copy` | 1 | string |
+| 37 | `eof` | 0 | int |
+| 38 | `file_exists` | 1 | int |
 
-参数个数由 `cyanrt_argc[35]` 给出，解释器、JIT 与 AOT 读取同一张表。
+参数个数由 `cyanrt_argc[39]` 给出，解释器、JIT 与 AOT 读取同一张表。
 调用约定：参数在栈上按从左到右排列（最左参数在栈较低处），返回值由运行时压栈。
 
 ## 5. 函数调用约定
@@ -153,11 +159,15 @@ Cyan 程序以 `.cyb` 文件分发，由 `cyanvm`（解释器 / JIT）执行，�
 - 局部槽位：参数占据 `0..nparams-1`，其余局部变量从 `nparams` 开始编号，由编译器静态分配。
 - 调用：`call fidx` 从当前栈顶依次弹出 `nparams` 个值传入被调函数的新帧。
 - 返回值：`ret` 弹出栈顶返回给调用者；调用者将返回值压栈。
-- 解释器使用独立 C 栈递归调用 `vm_call()`，深度上限 2000（超过则报错并以 70 退出）。
+- 递归深度上限 2000 帧；超限时 trap（退出码 70），不会段错误：
+  - 解释器与 JIT 的帧（`locals[256] + st[1024]`，10 KiB）按深度放在预分配的堆池里；
+  - AOT 在编译期做栈深度数据流分析：每个函数的操作数栈数组按精确最大深度分配（不再固定 512），
+    并为每个函数生成递归计数包装器；若最坏帧过大，上限会自动下调以适配 C 栈。
 - JIT（`cyanjit_x64.c` / `cyanjit_arm64.c`）在进程内把字节码翻译为机器码；无法编译的函数回退解释器；
   设置 `CYAN_JIT=0` 可强制纯解释执行。
-- AOT（`cyanaot`）把每个函数翻译成一个 C 函数（`fn_<i>`），附带内嵌的运行时源码编译成本机 ELF；
-  生成的程序以 `cyanrt_init(argc-1, argv+1)` 初始化并调用入口函数。
+- AOT（`cyanaot`）把每个函数翻译成一个 C 函数（`fnbody_<i>` + 深度检查包装 `fn_<i>`），默认用 `-O2` 编译
+  （可用 `CYAN_AOT_OPT` 覆盖），附带内嵌的运行时源码编译成本机 ELF；生成的程序先把常量池包装成字符串句柄，
+  再 `cyanrt_init(argc-1, argv+1)` 并调用入口函数。AOT 的 `st[]` 分析失败会报错而不是生成不安全代码。
 
 ## 6. 版本与兼容性
 

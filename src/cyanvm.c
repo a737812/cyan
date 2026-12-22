@@ -28,13 +28,28 @@ static uint16_t rd_u16(const uint8_t *c) { return (uint16_t)(c[0] | (c[1] << 8))
 #define VM_LOCALS 256
 #define VM_MAX_DEPTH 2000
 
+#define VM_FRAME (VM_LOCALS + VM_STACK)
+/* Interpreter frames live on the heap (one slot per call depth) so that the
+ * depth limit (VM_MAX_DEPTH) is actually reachable instead of overflowing the
+ * C stack: each frame is 10 KiB, far too large for 2000 nested C frames. */
+static int64_t *g_frames = NULL;
+
+static int64_t *vm_frame(void) {
+    if (!g_frames) {
+        g_frames = (int64_t *)calloc((size_t)VM_MAX_DEPTH * VM_FRAME, sizeof(int64_t));
+        if (!g_frames) { fprintf(stderr, "cyanvm: out of memory\n"); _exit(127); }
+    }
+    return g_frames + (size_t)(g_depth - 1) * VM_FRAME;
+}
+
 static int64_t vm_call(uint32_t fidx, const int64_t *args) {
     if (fidx >= g_prog.nfunc) { fprintf(stderr, "cyanvm: bad function index %u\n", fidx); return 0; }
-    if (g_depth >= VM_MAX_DEPTH) { fprintf(stderr, "cyanvm: stack overflow (recursion too deep)\n"); _exit(70); }
+    if (g_depth >= VM_MAX_DEPTH) cyanrt_trap("stack overflow (recursion too deep)");
     g_depth++;
     CybFunc *fn = &g_prog.funcs[fidx];
-    int64_t locals[VM_LOCALS];
-    int64_t st[VM_STACK];
+    int64_t *frame = vm_frame();
+    int64_t *locals = frame;
+    int64_t *st = frame + VM_LOCALS;
     int sp = 0;
     uint32_t pc = 0, n = fn->code_len;
     const uint8_t *c = fn->code;
@@ -95,8 +110,18 @@ static int64_t vm_call(uint32_t fidx, const int64_t *args) {
         case OP_ADD: if (sp < 2) goto bad; { int64_t b = st[--sp]; st[sp - 1] = (int64_t)((uint64_t)st[sp - 1] + (uint64_t)b); } break;
         case OP_SUB: if (sp < 2) goto bad; { int64_t b = st[--sp]; st[sp - 1] = (int64_t)((uint64_t)st[sp - 1] - (uint64_t)b); } break;
         case OP_MUL: if (sp < 2) goto bad; { int64_t b = st[--sp]; st[sp - 1] = (int64_t)((uint64_t)st[sp - 1] * (uint64_t)b); } break;
-        case OP_DIV: if (sp < 2) goto bad; { int64_t b = st[--sp]; st[sp - 1] = b ? st[sp - 1] / b : 0; } break;
-        case OP_MOD: if (sp < 2) goto bad; { int64_t b = st[--sp]; st[sp - 1] = b ? st[sp - 1] % b : 0; } break;
+        case OP_DIV: if (sp < 2) goto bad; {
+            int64_t b = st[--sp];
+            int64_t a = st[sp - 1];
+            if (b == 0) cyanrt_trap("division by zero");
+            st[sp - 1] = (b == -1) ? (int64_t)(-(uint64_t)a) : a / b;
+        } break;
+        case OP_MOD: if (sp < 2) goto bad; {
+            int64_t b = st[--sp];
+            int64_t a = st[sp - 1];
+            if (b == 0) cyanrt_trap("modulo by zero");
+            st[sp - 1] = (b == -1) ? 0 : a % b;
+        } break;
         case OP_NEG: if (sp < 1) goto bad; st[sp - 1] = (int64_t)(-(uint64_t)st[sp - 1]); break;
         case OP_BAND: if (sp < 2) goto bad; { int64_t b = st[--sp]; st[sp - 1] &= b; } break;
         case OP_BOR: if (sp < 2) goto bad; { int64_t b = st[--sp]; st[sp - 1] |= b; } break;
@@ -275,6 +300,9 @@ int main(int argc, char **argv) {
     if (cyb_load(argv[argi], &g_prog) < 0) return 1;
     if (dis) { disasm(&g_prog); return 0; }
     g_globals = (int64_t *)calloc(g_prog.nglob ? g_prog.nglob : 1, sizeof(int64_t));
+    /* constant-pool strings become managed mutable string handles */
+    for (uint32_t i = 0; i < g_prog.nconst; i++)
+        g_prog.consts[i] = (char *)(intptr_t)rt_str_from_literal(g_prog.consts[i]);
     cyanrt_init(argc - argi - 1, argv + argi + 1);
     jit_set_interp(interp_call);
     int64_t r = 0;

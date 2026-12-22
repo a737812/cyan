@@ -23,6 +23,7 @@ extern FILE *stderr;
 
 extern void *malloc(rt_size_t);
 extern void free(void *);
+extern void *realloc(void *, rt_size_t);
 extern void exit(int);
 extern void _exit(int);
 extern int printf(const char *, ...);

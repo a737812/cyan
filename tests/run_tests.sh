@@ -103,6 +103,39 @@ for src in "$ROOT"/tests/errors/*.cy; do
     fi
 done
 
+echo "== runtime traps (must fail identically on every backend) =="
+for src in "$ROOT"/tests/traps/*.cy; do
+    [ -e "$src" ] || continue
+    name="$(basename "$src" .cy)"
+    pat="$(cat "$ROOT/tests/traps/$name.err")"
+    cyb="$TMP/trap_$name.cyb"
+    if ! $RUN "$BIN/cyanc" "$src" -o "$cyb" 2>"$TMP/cerr"; then
+        bad "traps/$name: compile failed: $(cat "$TMP/cerr")"
+        continue
+    fi
+    t_ok=1
+    check_trap() { # $1=label $2=stdout file $3=stderr file $4=rc
+        if [ "$4" != 70 ]; then bad "traps/$name [$1]: exit code $4 (expected 70)"; t_ok=0; return; fi
+        if ! grep -qF -- "$pat" "$3"; then bad "traps/$name [$1]: stderr missing '$pat': $(cat "$3")"; t_ok=0; return; fi
+        if [ -s "$2" ]; then bad "traps/$name [$1]: unexpected stdout: $(cat "$2")"; t_ok=0; fi
+    }
+    set +e
+    CYAN_JIT=0 $RUN "$BIN/cyanvm" "$cyb" </dev/null >"$TMP/t1.out" 2>"$TMP/t1.err"; rc=$?
+    check_trap interp "$TMP/t1.out" "$TMP/t1.err" "$rc"
+    $RUN "$BIN/cyanvm" "$cyb" </dev/null >"$TMP/t2.out" 2>"$TMP/t2.err"; rc=$?
+    check_trap jit "$TMP/t2.out" "$TMP/t2.err" "$rc"
+    if [ "$HAVE_AOT" = 1 ]; then
+        if $RUN "$BIN/cyanaot" "$cyb" -o "$TMP/trap_$name.bin" >/dev/null 2>"$TMP/aerr"; then
+            $RUN "$TMP/trap_$name.bin" </dev/null >"$TMP/t3.out" 2>"$TMP/t3.err"; rc=$?
+            check_trap aot "$TMP/t3.out" "$TMP/t3.err" "$rc"
+        else
+            bad "traps/$name [aot compile]: $(cat "$TMP/aerr")"; t_ok=0
+        fi
+    fi
+    set -e
+    if [ "$t_ok" = 1 ]; then ok; echo "  ok   traps/$name"; fi
+done
+
 echo "== bytecode assembler =="
 for src in "$ROOT"/tests/asm/*.cya; do
     [ -e "$src" ] || continue

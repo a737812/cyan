@@ -5,7 +5,7 @@
 
 #include <stdint.h>
 
-#define CYAN_VERSION "1.0.0"
+#define CYAN_VERSION "1.0.1"
 
 #define CYB_MAGIC "CYAN"
 #define CYB_VERSION 1

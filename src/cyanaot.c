@@ -32,14 +32,123 @@ static void emit_cstr(FILE *o, const char *s) {
     fputc('"', o);
 }
 
+static int aot_inst_size(uint8_t op) {
+    switch (op) {
+    case OP_PUSH: case OP_PUSHS: case OP_GLOAD: case OP_GSTORE:
+    case OP_JMP: case OP_JZ: case OP_JNZ: case OP_CALL: case OP_CALLN: return 5;
+    case OP_LOAD: case OP_STORE: return 3;
+    default: return 1;
+    }
+}
+
+/* Abstract stack-depth analysis: returns the maximum operand-stack depth a
+ * function can reach (0 on success, -1 if the bytecode is malformed).  The
+ * generated C uses an exactly-sized `st[]` array, so deeply nested
+ * expressions can never smash the stack (the old fixed st[512] could). */
+static int aot_stack_max(const CybProgram *p, uint32_t fi, int *max_out) {
+    const CybFunc *fn = &p->funcs[fi];
+    const uint8_t *c = fn->code;
+    uint32_t n = fn->code_len;
+    if (!n) { *max_out = 0; return 0; }
+    int *d = (int *)malloc(((size_t)n + 1) * sizeof(int));
+    uint32_t cap = (size_t)n * 4 + 64;
+    uint32_t *q = (uint32_t *)malloc(cap * sizeof(uint32_t));
+    if (!d || !q) { free(d); free(q); return -1; }
+    for (uint32_t i = 0; i <= n; i++) d[i] = -1;
+    uint32_t qh = 0, qt = 0;
+    int maxd = 0, ok = 1;
+    d[0] = 0; q[qt++] = 0;
+    while (ok && qh < qt) {
+        uint32_t at = q[qh++];
+        int s = d[at];
+        if (at >= n) continue;
+        uint8_t op = c[at];
+        int sz = aot_inst_size(op);
+        if (at + (uint32_t)sz > n) { ok = 0; break; }
+        int out = s, need = 0;
+        int64_t tgt = -1;
+        int has_tgt = 0, falls = 1;
+        switch (op) {
+        case OP_PUSH: case OP_PUSHS: case OP_LOAD: case OP_GLOAD: out = s + 1; break;
+        case OP_DUP: need = 1; out = s + 1; break;
+        case OP_POP: case OP_STORE: case OP_GSTORE: need = 1; out = s - 1; break;
+        case OP_NEG: case OP_BNOT: case OP_LNOT: case OP_NEWARR: case OP_ALEN: need = 1; break;
+        case OP_ADD: case OP_SUB: case OP_MUL: case OP_DIV: case OP_MOD:
+        case OP_BAND: case OP_BOR: case OP_BXOR: case OP_SHL: case OP_SHR:
+        case OP_EQ: case OP_NE: case OP_LT: case OP_LE: case OP_GT: case OP_GE:
+        case OP_ALOAD: need = 2; out = s - 1; break;
+        case OP_ASTORE: need = 3; out = s - 3; break;
+        case OP_JZ: case OP_JNZ:
+            need = 1; out = s - 1;
+            tgt = (int64_t)(at + 5) + rd_i32(c + at + 1); has_tgt = 1; break;
+        case OP_JMP:
+            tgt = (int64_t)(at + 5) + rd_i32(c + at + 1); has_tgt = 1; falls = 0; break;
+        case OP_CALL: {
+            uint32_t f2 = rd_u32(c + at + 1);
+            if (f2 >= p->nfunc) { ok = 0; break; }
+            int ac = p->funcs[f2].nparams;
+            need = ac; out = s - ac + 1; break;
+        }
+        case OP_CALLN: {
+            uint32_t ni = rd_u32(c + at + 1);
+            if (ni >= NAT_COUNT) { ok = 0; break; }
+            int ac = cyanrt_argc[ni];
+            need = ac; out = s - ac + 1; break;
+        }
+        case OP_RET: case OP_HALT: falls = 0; break;
+        case OP_NOP: break;
+        default: ok = 0; break;
+        }
+        if (!ok) break;
+        if (need && s < need) { ok = 0; break; }
+        if (out < 0) { ok = 0; break; }
+        if (out > maxd) maxd = out;
+        if (has_tgt) {
+            if (tgt < 0 || tgt > (int64_t)n) { ok = 0; break; }
+            uint32_t tt = (uint32_t)tgt;
+            if (d[tt] < out) {
+                if (qt == cap) {
+                    cap *= 2;
+                    uint32_t *nq = (uint32_t *)realloc(q, cap * sizeof(uint32_t));
+                    if (!nq) { ok = 0; break; }
+                    q = nq;
+                }
+                d[tt] = out; q[qt++] = tt;
+            }
+        }
+        if (falls) {
+            uint32_t nx = at + (uint32_t)sz;
+            if (d[nx] < out) {
+                if (qt == cap) {
+                    cap *= 2;
+                    uint32_t *nq = (uint32_t *)realloc(q, cap * sizeof(uint32_t));
+                    if (!nq) { ok = 0; break; }
+                    q = nq;
+                }
+                d[nx] = out; q[qt++] = nx;
+            }
+        }
+    }
+    free(d); free(q);
+    if (!ok) return -1;
+    *max_out = maxd;
+    return 0;
+}
+
 static int gen_func(FILE *o, CybProgram *p, uint32_t fi) {
     CybFunc *fn = &p->funcs[fi];
     const uint8_t *c = fn->code;
     uint32_t n = fn->code_len, pc = 0;
     int nl = fn->nlocals > fn->nparams ? fn->nlocals : fn->nparams;
     if (nl < 1) nl = 1;
-    fprintf(o, "static i64 fn_%u(const i64 *p) {\n", fi);
-    fprintf(o, "  i64 lv[%d]; i64 st[512]; int sp = 0; (void)p; (void)lv; (void)st; (void)sp;\n", nl);
+    int smax = 0;
+    if (aot_stack_max(p, fi, &smax) < 0) {
+        fprintf(stderr, "cyanaot: malformed operand stack in function %s\n", fn->name);
+        return -1;
+    }
+    int stsz = smax + 16;
+    fprintf(o, "static i64 fnbody_%u(const i64 *p) {\n", fi);
+    fprintf(o, "  i64 lv[%d]; i64 st[%d]; int sp = 0; (void)p; (void)lv; (void)st; (void)sp;\n", nl, stsz);
     for (int i = 0; i < fn->nparams; i++) fprintf(o, "  lv[%d] = p[%d];\n", i, i);
     fprintf(o, "L%u_0: ;\n", fi);
     while (pc < n) {
@@ -73,8 +182,8 @@ static int gen_func(FILE *o, CybProgram *p, uint32_t fi) {
         case OP_ADD: fprintf(o, "  { i64 b = st[--sp]; st[sp-1] = (i64)((u64)st[sp-1] + (u64)b); }\n"); break;
         case OP_SUB: fprintf(o, "  { i64 b = st[--sp]; st[sp-1] = (i64)((u64)st[sp-1] - (u64)b); }\n"); break;
         case OP_MUL: fprintf(o, "  { i64 b = st[--sp]; st[sp-1] = (i64)((u64)st[sp-1] * (u64)b); }\n"); break;
-        case OP_DIV: fprintf(o, "  { i64 b = st[--sp]; st[sp-1] = b ? st[sp-1] / b : 0; }\n"); break;
-        case OP_MOD: fprintf(o, "  { i64 b = st[--sp]; st[sp-1] = b ? st[sp-1] %% b : 0; }\n"); break;
+        case OP_DIV: fprintf(o, "  { i64 b = st[--sp], a = st[sp-1]; if (!b) cyanrt_trap(\"division by zero\"); st[sp-1] = (b == -1) ? (i64)(-(u64)a) : a / b; }\n"); break;
+        case OP_MOD: fprintf(o, "  { i64 b = st[--sp], a = st[sp-1]; if (!b) cyanrt_trap(\"modulo by zero\"); st[sp-1] = (b == -1) ? 0 : a %% b; }\n"); break;
         case OP_NEG: fprintf(o, "  st[sp-1] = (i64)(-(u64)st[sp-1]);\n"); break;
         case OP_BAND: fprintf(o, "  { i64 b = st[--sp]; st[sp-1] &= b; }\n"); break;
         case OP_BOR: fprintf(o, "  { i64 b = st[--sp]; st[sp-1] |= b; }\n"); break;
@@ -187,9 +296,29 @@ int main(int argc, char **argv) {
     FILE *o = fopen(cpath, "w");
     if (!o) { fprintf(stderr, "cyanaot: cannot write %s\n", cpath); return 1; }
     fprintf(o, "/* generated by cyanaot from %s */\n", in);
-    fprintf(o, "typedef long i64; typedef unsigned long u64;\n");
+    fprintf(o, "typedef long i64; typedef unsigned long u64; typedef unsigned int u32;\n");
     fprintf(o, "extern void cyanrt_init(int argc, char **argv);\n");
     fprintf(o, "extern i64 cyanrt_native(int idx, const i64 *args, int argc);\n");
+    fprintf(o, "extern void cyanrt_trap(const char *msg);\n");
+    fprintf(o, "extern i64 rt_str_from_literal(const char *s);\n");
+    /* recursion guard: 2000 frames max, or fewer when frames are very large so
+     * that the C stack can never overflow (worst-case frame is accounted for) */
+    {
+        size_t maxframe = 0;
+        for (uint32_t f = 0; f < p.nfunc; f++) {
+            int sm = 0;
+            if (aot_stack_max(&p, f, &sm) < 0) sm = 1200;
+            int nl = p.funcs[f].nlocals > p.funcs[f].nparams ? p.funcs[f].nlocals : p.funcs[f].nparams;
+            if (nl < 1) nl = 1;
+            size_t fb = (size_t)nl * 8 + (size_t)(sm + 16) * 8 + 256;
+            if (fb > maxframe) maxframe = fb;
+        }
+        if (maxframe < 512) maxframe = 512;
+        long maxd = (long)(6 * 1024 * 1024 / maxframe);
+        if (maxd > 2000) maxd = 2000;
+        if (maxd < 16) maxd = 16;
+        fprintf(o, "static int __cyan_depth;\n#define __CYAN_MAX_DEPTH %ld\n", maxd);
+    }
     fprintf(o, "extern i64 *rt_newarr(i64 n); extern i64 rt_arr_get(const i64 *a, i64 i);\n");
     fprintf(o, "extern void rt_arr_set(i64 *a, i64 i, i64 v); extern i64 rt_arr_len(const i64 *a);\n");
     fprintf(o, "static const char *K[%u] = {", p.nconst ? p.nconst : 1);
@@ -201,7 +330,15 @@ int main(int argc, char **argv) {
     for (uint32_t f = 0; f < p.nfunc; f++) {
         if (gen_func(o, &p, f) < 0) { fclose(o); if (!emit_c) unlink(cpath); return 1; }
     }
-    fprintf(o, "int main(int argc, char **argv) {\n  static i64 dummy[1];\n  cyanrt_init(argc - 1, argv + 1);\n  i64 r = fn_%u(dummy);\n  (void)K; (void)G;\n  return (int)(r & 0xff);\n}\n", p.entry);
+    for (uint32_t f = 0; f < p.nfunc; f++) {
+        fprintf(o, "static i64 fn_%u(const i64 *p) {\n"
+                   "  if (__cyan_depth >= __CYAN_MAX_DEPTH) cyanrt_trap(\"stack overflow (recursion too deep)\");\n"
+                   "  __cyan_depth++;\n  i64 r = fnbody_%u(p);\n  __cyan_depth--;\n  return r;\n}\n", f, f);
+    }
+    fprintf(o, "int main(int argc, char **argv) {\n  static i64 dummy[1];\n"
+               "  for (u32 i = 0; i < %u; i++) K[i] = (const char *)(long)rt_str_from_literal(K[i]);\n"
+               "  cyanrt_init(argc - 1, argv + 1);\n  i64 r = fn_%u(dummy);\n  (void)K; (void)G;\n  return (int)(r & 0xff);\n}\n",
+            p.nconst, p.entry);
     fclose(o);
     if (emit_c) { printf("cyanaot: emitted C to %s\n", ou); return 0; }
 
@@ -246,7 +383,12 @@ int main(int argc, char **argv) {
     char *args[16];
     int ai = 0;
     args[ai++] = cc;
-    if (!is_tcc) { args[ai++] = "-O1"; args[ai++] = "-fwrapv"; args[ai++] = "-w"; }
+    if (!is_tcc) {
+        const char *opt = getenv("CYAN_AOT_OPT");
+        args[ai++] = (char *)(opt && *opt ? opt : "-O2");
+        args[ai++] = "-fwrapv";
+        args[ai++] = "-w";
+    }
     args[ai++] = "-o"; args[ai++] = (char *)ou;
     args[ai++] = "-I";
     args[ai++] = rtdir;
