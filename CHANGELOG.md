@@ -1,5 +1,27 @@
 # Changelog
 
+## v1.0.2
+
+### 修复
+- **深表达式在三后端一致**：解释器与 x86_64/AArch64 JIT 的表达式栈不再固定 1024 槽。
+  - 解释器每层调用帧的求值栈按需 `realloc` 增长，上限 65536 槽；
+  - JIT 在字节码验证阶段计算每个函数的最大栈深，按栈深为每层调用帧分配求值栈；
+  - 编译器在递归下降解析器中加表达式嵌套上限 **4096 层**，超过时给出干净诊断
+    `expression nesting too deep (max 4096)`（此前约 10000 层会触发 cyanc 自身段错误）。
+  - 现在 `1+(1+(...))` 这类 1030+ 层右嵌套表达式在解释器、JIT、AOT 上都能正确求值，
+    不再出现「AOT 能算、VM 报 `invalid bytecode`（退出码 70）」。
+- 新增回归用例 `tests/cases/deep_expr_right.cy`（1200 层右嵌套）与
+  `tests/errors/nesting_too_deep.cy`（4100 层，期望编译期诊断）；全部 40 项测试通过（x86_64 + aarch64/QEMU）。
+
+### ⚠ 兼容性说明（v1.0.1 起的破坏性变更）
+
+v1.0.1 把数组越界从「静默读 0 / 写忽略」改成了 runtime trap（stderr `cyan: runtime error: array index out of bounds`，
+退出码 70）。**Aether OS 现存的 `.a` 程序如果存在越界访问，升级后会从“静默得到错值”变成“当场终止”**，
+移植/重新编译前请检查下标边界（`0 <= i < arr_len(a)`）。同类由静默错值改为 trap 的还有：
+除零 / 取模零、递归超过 2000 帧、负长度数组、>256 MiB 文件读取；`const` 赋值改为编译错误；
+`string` 改为共享可变缓冲区（`a = b; a += "x"` 会同时改 `b`，需要独立副本用 `str_copy`）。
+完整的逐项对照与迁移建议见 [`docs/language.md` §12](docs/language.md#12-从-aether-c--v100-迁移破坏性变更)。
+
 ## v1.0.1
 
 稳定性与运行时语义修复（依据对解释器 / JIT / AOT 的交叉实测）：

@@ -40,7 +40,7 @@ Cyan 是静态类型、面向过程的编译型语言：源码（`.cy`）由 `cy
 | `bool` | `int` 的别名；`true` = 1，`false` = 0 |
 | `string` | 共享、**可变**的堆字符串缓冲区句柄：`+=` 原地追加（摊还 O(1)），`+` 新建字符串，`==`/`!=` 按内容比较；赋值共享同一缓冲区，需要独立副本用 `str_copy(s)` |
 | `strings` | 字符串数组（由 `str_split` 返回，`a[i]` 的类型是 `string`） |
-| `int name[N]` | 局部/全局整数数组，长度 `N` 为编译期常量；`arr_len(a)` 取长度，越界读写安全（读得 0，写忽略） |
+| `int name[N]` | 局部/全局整数数组，长度 `N` 为编译期常量；`arr_len(a)` 取长度；下标越界（读或写）触发 runtime trap（见 §9） |
 | `string name[N]` | 局部字符串数组（类型记为 `strings`，`a[i]` 为 `string`） |
 | `void` | 仅用于函数返回类型 |
 
@@ -48,7 +48,7 @@ Cyan 是静态类型、面向过程的编译型语言：源码（`.cy`）由 `cy
 
 ```c
 int a = 1, b, c = 2;
-const int LIMIT = 10;   // const 仅作标注，不改变语义
+const int LIMIT = 10;   // const 变量只读：重新赋值/++/-- 为编译错误
 string s = "hi";
 strings parts = str_split(s, "");
 int arr[16];
@@ -178,6 +178,8 @@ int total(string names[], int n) { /* string a[] 形参是 strings 数组 */ }
   AOT 程序按最坏帧大小自动下调上限，因此三个后端都是干净地 trap 而不会段错误。
 - 字符串是共享可变缓冲区，内存不回收（进程退出时释放）；`+=` 的原地追加使循环拼接为摊还 O(1)，不再 O(n²)。
 - 栈式求值：函数调用参数按从左到右压栈；最多 256 个局部槽位（含编译器临时槽）。
+- 表达式求值栈：解释器与 JIT 按函数的最大栈深（字节码验证器静态分析）在堆上按需分配，容量上限 65536 槽，
+  远高于编译器允许的表达式嵌套上限（4096 层）。同一份表达式在解释器 / JIT / AOT 三后端都可运行或都被编译期拒绝。
 - 局部变量在同一函数内共享作用域（块不引入新的作用域；重复声明沿用第一个槽位）。
 
 ## 10. 编译器限制
@@ -191,6 +193,7 @@ int total(string names[], int n) { /* string a[] 形参是 strings 数组 */ }
 | 嵌套循环的 break/continue 目标 | 每层 64 |
 | 全局初始化项 | 512 |
 | 源码单行长度 | 8191 字节 |
+| 表达式嵌套深度（括号 / 三元 / 一元） | 4096 层（超过报 `expression nesting too deep`） |
 | 宏数量 | 256 |
 | `#include` 嵌套 | 16 层 |
 
@@ -203,3 +206,28 @@ $ cyanc examples/hello.cy -o hello.cyb
 $ cyanc tests/errors/type_mismatch.cy -o /tmp/x.cyb
 cyanc: tests/errors/type_mismatch.cy:1: error: type mismatch in initializer of 'a': int vs string
 ```
+
+## 12. 从 Aether-C / v1.0.0 迁移（破坏性变更）
+
+v1.0.1 起把若干「静默错值」改成了确定的运行时错误（trap：stderr 打印 `cyan: runtime error: ...`，
+退出码 **70**）。**旧程序（包括 Aether OS 里的 `.a` 程序）若存在以下依赖旧行为的地方，升级后会从
+“算出一个错值”变成“当场终止”，移植前需要检查。**
+
+| 场景 | v1.0.0 / Aether-C 旧行为 | v1.0.1+ 行为 | 迁移建议 |
+|---|---|---|---|
+| 数组越界读 `a[i]`（`i < 0` 或 `i >= arr_len(a)`） | 静默返回 `0` | trap `array index out of bounds`，退出码 70 | 访问前判断 `i >= 0 && i < arr_len(a)`，或修正下标逻辑 |
+| 数组越界写 `a[i] = v` | 静默忽略 | trap `array index out of bounds`，退出码 70 | 同上；不要再用「写越界当丢弃」做边界保护 |
+| 除以零 / 取模零 | 静默返回 `0` | trap `division by zero` / `modulo by zero`，退出码 70 | 先判断除数非零 |
+| 递归深度 | 约 786 层后段错误（VM/JIT）、AOT 512/`st` 溢出 | 统一上限 2000 帧（含入口 2 帧），超过 trap `stack overflow (recursion too deep)` | 改写为迭代或显式栈；不要依赖旧的“更深会崩溃” |
+| `const` 变量赋值 / 复合赋值 / `++` `--` | 被忽略，照常修改 | 编译错误 `cannot assign/modify const variable` | 去掉 `const` 或删除赋值 |
+| `string` 赋值后 `+=` | 重新赋值新串的指针，`b` 不变 | 共享可变缓冲区：`a = b; a += "x"` 会同时改 `b` | 需要独立副本时用 `str_copy(b)` |
+| `read_line()` 到 EOF | 一直返回空串，无法区分 EOF 与空行 | 仍返回空串，但新增 `eof()` 可在读到 EOF 后区分 | 循环改为 `while (!eof()) { s = read_line(); ... }` |
+| `file_read` 读取超大文件 | 静默截断/失败 | 超过 256 MiB trap `file too large (limit 256 MiB)` | 分块读取 |
+
+非破坏性说明：
+
+- 表达式嵌套上限为 4096 层（超过会在编译期报 `expression nesting too deep`，不再触发编译器段错误）；
+  解释器 / JIT / AOT 使用同一上限，不再出现「AOT 能算、VM 报 invalid bytecode」。
+- 除零、越界等 trap 在解释器 / JIT / AOT 三后端输出相同错误信息与退出码，便于脚本统一判断 `$? = 70`。
+- `INT64_MIN / -1` 与 `INT64_MIN % -1` 统一回绕为 `INT64_MIN` / `0`，不再产生 SIGFPE。
+

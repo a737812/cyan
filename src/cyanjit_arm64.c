@@ -32,7 +32,7 @@ int jit_run(CybProgram *p, int64_t *globals, uint32_t entry, int64_t *out) {
 #include <unistd.h>
 #include <stdint.h>
 
-#define JVM_STACK 1024
+#define JVM_STACK CYAN_STACK_CAP
 #define JVM_LOCALS 256
 #define JVM_MAX_DEPTH 2000
 
@@ -51,6 +51,7 @@ static JitInterpFn g_interp;
 static int g_depth;
 static JitFn *g_cache;
 static uint8_t *g_state;
+static int *g_stmax;        /* per-function max expression-stack slots (from verifier) */
 int64_t *jit_globals_ptr;
 
 
@@ -239,6 +240,7 @@ static JitFn compile_func(uint32_t fidx) {
         for (uint32_t i2 = 0; i2 <= n; i2++) sp_in[i2] = -2;
         uint32_t qh = 0, qt = 0;
         sp_in[0] = 0; queue[qt++] = 0;
+        int maxout = 0;
         while (ok && qh < qt) {
             uint32_t at = queue[qh++];
             int s = sp_in[at];
@@ -282,6 +284,7 @@ static JitFn compile_func(uint32_t fidx) {
             if (need && s < need) ok = 0;
             if (out < 0 || out > JVM_STACK) ok = 0;
             if (!ok) break;
+            if (out > maxout) maxout = out;
             if (have_succ) { succ0 = at + (uint32_t)sz2; nsucc = 1; }
             for (int k = 0; k < nsucc && ok; k++) {
                 uint32_t s2 = (k == 0) ? succ0 : succ1;
@@ -289,6 +292,7 @@ static JitFn compile_func(uint32_t fidx) {
                 else if (sp_in[s2] != out) ok = 0;
             }
         }
+        if (ok && g_stmax) g_stmax[fidx] = maxout + 1;
         free(sp_in); free(queue);
     }
     if (!ok) { free(off); free(is_bound); return NULL; }
@@ -557,10 +561,16 @@ static JitFn get_fn(uint32_t fidx) {
     return f;
 }
 
-#define JIT_FRAME (JVM_LOCALS + JVM_STACK)
-/* Frames are heap-allocated per recursion depth (10 KiB each): keeping them on
- * the C stack would overflow long before JVM_MAX_DEPTH is reached. */
-static int64_t *g_jit_frames = NULL;
+/* Frames are heap-allocated per recursion depth: keeping them on the C stack
+ * would overflow long before JVM_MAX_DEPTH is reached. Each depth's value
+ * stack is sized from the verifier's max-stack analysis of the callee, so
+ * deep expressions never hit a fixed cap. */
+typedef struct {
+    int64_t *locals;
+    int64_t *st;
+    int cap;
+} JitFrame;
+static JitFrame *g_jit_frames = NULL;
 
 static int64_t jit_call_func(uint32_t fidx, const int64_t *args) {
     if (fidx >= g_p->nfunc) { fprintf(stderr, "cyanvm: bad function index %u\n", fidx); return 0; }
@@ -571,14 +581,27 @@ static int64_t jit_call_func(uint32_t fidx, const int64_t *args) {
         return 0;
     }
     if (!g_jit_frames) {
-        g_jit_frames = (int64_t *)calloc((size_t)JVM_MAX_DEPTH * JIT_FRAME, sizeof(int64_t));
+        g_jit_frames = (JitFrame *)calloc(JVM_MAX_DEPTH, sizeof(JitFrame));
         if (!g_jit_frames) { fprintf(stderr, "cyanvm: out of memory\n"); _exit(127); }
     }
     g_depth++;
-    int64_t *frame = g_jit_frames + (size_t)(g_depth - 1) * JIT_FRAME;
-    int64_t *locals = frame;
-    int64_t *st = frame + JVM_LOCALS;
+    JitFrame *fr = &g_jit_frames[g_depth - 1];
+    if (!fr->locals) {
+        fr->locals = (int64_t *)calloc(JVM_LOCALS, sizeof(int64_t));
+        if (!fr->locals) { fprintf(stderr, "cyanvm: out of memory\n"); _exit(127); }
+    }
+    int need = (g_stmax && fidx < g_p->nfunc) ? g_stmax[fidx] : 8;
+    if (need < 8) need = 8;
+    if (need > fr->cap) {
+        int64_t *ns = (int64_t *)realloc(fr->st, (size_t)need * sizeof(int64_t));
+        if (!ns) { fprintf(stderr, "cyanvm: out of memory\n"); _exit(127); }
+        fr->st = ns;
+        fr->cap = need;
+    }
+    int64_t *locals = fr->locals;
+    int64_t *st = fr->st;
     memset(locals, 0, sizeof(int64_t) * JVM_LOCALS);
+    memset(st, 0, sizeof(int64_t) * (size_t)need);
     JitCtx ctx;
     ctx.locals = locals;
     ctx.st = st;
@@ -602,7 +625,8 @@ int jit_run(CybProgram *p, int64_t *globals, uint32_t entry, int64_t *out) {
     g_depth = 0;
     g_cache = (JitFn *)calloc(p->nfunc, sizeof(JitFn));
     g_state = (uint8_t *)calloc(p->nfunc, 1);
-    if (!g_cache || !g_state) { free(g_cache); free(g_state); return 0; }
+    g_stmax = (int *)calloc(p->nfunc, sizeof(int));
+    if (!g_cache || !g_state || !g_stmax) { free(g_cache); free(g_state); free(g_stmax); return 0; }
     int64_t r = jit_call_func(entry, NULL);
     if (out) *out = r;
     return 1;

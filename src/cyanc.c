@@ -856,7 +856,8 @@ static int parse_or(int *t) {
     }
     return 0;
 }
-static int parse_cond(int *t) {
+static int parse_cond(int *t);
+static int parse_cond_inner(int *t) {
     if (parse_or(t) < 0) return -1;
     while (is_p("?")) {
         int line = cur()->line;
@@ -876,6 +877,17 @@ static int parse_cond(int *t) {
         else die(line, "type mismatch in '?:' branches (%s vs %s)", tyname(ta), tyname(tb));
     }
     return 0;
+}
+/* Guard the recursive-descent chain against C stack exhaustion: each nesting
+ * level of parentheses / ternary / unary goes through parse_cond again. */
+static int g_expr_depth = 0;
+static int parse_cond(int *t) {
+    if (g_expr_depth >= CYAN_MAX_EXPR_DEPTH)
+        die(cur()->line, "expression nesting too deep (max %d)", CYAN_MAX_EXPR_DEPTH);
+    g_expr_depth++;
+    int rc = parse_cond_inner(t);
+    g_expr_depth--;
+    return rc;
 }
 static int parse_expr(int *t) { return parse_cond(t); }
 

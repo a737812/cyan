@@ -5,7 +5,18 @@
 
 #include <stdint.h>
 
-#define CYAN_VERSION "1.0.1"
+#define CYAN_VERSION "1.0.2"
+
+/* Maximum nesting depth accepted by the compiler for a single expression
+ * (parentheses, ternary branches, unary operators). Keeps cyanc's recursive
+ * descent parser well inside the C stack while still far deeper than any
+ * hand-written code. */
+#define CYAN_MAX_EXPR_DEPTH 4096
+/* Capacity (in 64-bit slots) of a function's expression evaluation stack in
+ * the interpreter and JIT. Must be >= CYAN_MAX_EXPR_DEPTH + headroom for
+ * call arguments and array temporaries; the JIT verifier rejects bytecode
+ * that needs more and the VM grows its per-frame stack up to this cap. */
+#define CYAN_STACK_CAP 65536
 
 #define CYB_MAGIC "CYAN"
 #define CYB_VERSION 1

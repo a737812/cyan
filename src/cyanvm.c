@@ -24,22 +24,47 @@ static int32_t rd_i32(const uint8_t *c) {
 static uint32_t rd_u32(const uint8_t *c) { return (uint32_t)rd_i32(c); }
 static uint16_t rd_u16(const uint8_t *c) { return (uint16_t)(c[0] | (c[1] << 8)); }
 
-#define VM_STACK 1024
+#define VM_STACK_MAX CYAN_STACK_CAP
 #define VM_LOCALS 256
 #define VM_MAX_DEPTH 2000
 
-#define VM_FRAME (VM_LOCALS + VM_STACK)
-/* Interpreter frames live on the heap (one slot per call depth) so that the
- * depth limit (VM_MAX_DEPTH) is actually reachable instead of overflowing the
- * C stack: each frame is 10 KiB, far too large for 2000 nested C frames. */
-static int64_t *g_frames = NULL;
+/* Interpreter frames live on the heap (one per call depth) so that the depth
+ * limit (VM_MAX_DEPTH) is actually reachable instead of overflowing the C
+ * stack. The expression stack grows on demand up to VM_STACK_MAX so that any
+ * expression the compiler accepts can run on the interpreter as well (it used
+ * to be a fixed 1024 slots and rejected deep expressions as bad bytecode). */
+typedef struct {
+    int64_t *locals;
+    int64_t *st;
+    int cap;
+} VmFrame;
+static VmFrame *g_frames = NULL;
 
-static int64_t *vm_frame(void) {
+static VmFrame *vm_frame(void) {
     if (!g_frames) {
-        g_frames = (int64_t *)calloc((size_t)VM_MAX_DEPTH * VM_FRAME, sizeof(int64_t));
+        g_frames = (VmFrame *)calloc(VM_MAX_DEPTH, sizeof(VmFrame));
         if (!g_frames) { fprintf(stderr, "cyanvm: out of memory\n"); _exit(127); }
     }
-    return g_frames + (size_t)(g_depth - 1) * VM_FRAME;
+    VmFrame *fr = &g_frames[g_depth - 1];
+    if (!fr->locals) {
+        fr->locals = (int64_t *)calloc(VM_LOCALS, sizeof(int64_t));
+        if (!fr->locals) { fprintf(stderr, "cyanvm: out of memory\n"); _exit(127); }
+    }
+    return fr;
+}
+
+/* Ensure the expression stack can hold `need` slots. Returns 0 on failure. */
+static int vm_reserve(int64_t **stp, int *cap, int need) {
+    if (need <= *cap) return 1;
+    if (need > VM_STACK_MAX) return 0;
+    int nc = *cap ? *cap : 64;
+    while (nc < need) nc *= 2;
+    if (nc > VM_STACK_MAX) nc = VM_STACK_MAX;
+    int64_t *ns = (int64_t *)realloc(*stp, (size_t)nc * sizeof(int64_t));
+    if (!ns) return 0;
+    *stp = ns;
+    *cap = nc;
+    return 1;
 }
 
 static int64_t vm_call(uint32_t fidx, const int64_t *args) {
@@ -47,9 +72,10 @@ static int64_t vm_call(uint32_t fidx, const int64_t *args) {
     if (g_depth >= VM_MAX_DEPTH) cyanrt_trap("stack overflow (recursion too deep)");
     g_depth++;
     CybFunc *fn = &g_prog.funcs[fidx];
-    int64_t *frame = vm_frame();
-    int64_t *locals = frame;
-    int64_t *st = frame + VM_LOCALS;
+    VmFrame *fr = vm_frame();
+    int64_t *locals = fr->locals;
+    int64_t *st = fr->st;
+    int stcap = fr->cap;
     int sp = 0;
     uint32_t pc = 0, n = fn->code_len;
     const uint8_t *c = fn->code;
@@ -65,7 +91,7 @@ static int64_t vm_call(uint32_t fidx, const int64_t *args) {
         case OP_PUSH: {
             if (pc + 4 > n) goto bad;
             int32_t v = rd_i32(c + pc); pc += 4;
-            if (sp >= VM_STACK) goto bad;
+            if (!vm_reserve(&st, &stcap, sp + 1)) goto bad;
             st[sp++] = v;
             break;
         }
@@ -73,14 +99,14 @@ static int64_t vm_call(uint32_t fidx, const int64_t *args) {
             if (pc + 4 > n) goto bad;
             uint32_t idx = rd_u32(c + pc); pc += 4;
             if (idx >= g_prog.nconst) goto bad;
-            if (sp >= VM_STACK) goto bad;
+            if (!vm_reserve(&st, &stcap, sp + 1)) goto bad;
             st[sp++] = (int64_t)(intptr_t)g_prog.consts[idx];
             break;
         }
         case OP_LOAD: {
             if (pc + 2 > n) goto bad;
             uint16_t slot = rd_u16(c + pc); pc += 2;
-            if (slot >= VM_LOCALS || sp >= VM_STACK) goto bad;
+            if (slot >= VM_LOCALS || !vm_reserve(&st, &stcap, sp + 1)) goto bad;
             st[sp++] = locals[slot];
             break;
         }
@@ -94,7 +120,7 @@ static int64_t vm_call(uint32_t fidx, const int64_t *args) {
         case OP_GLOAD: {
             if (pc + 4 > n) goto bad;
             uint32_t idx = rd_u32(c + pc); pc += 4;
-            if (idx >= g_prog.nglob || sp >= VM_STACK) goto bad;
+            if (idx >= g_prog.nglob || !vm_reserve(&st, &stcap, sp + 1)) goto bad;
             st[sp++] = g_globals[idx];
             break;
         }
@@ -106,7 +132,7 @@ static int64_t vm_call(uint32_t fidx, const int64_t *args) {
             break;
         }
         case OP_POP: if (sp < 1) goto bad; sp--; break;
-        case OP_DUP: if (sp < 1 || sp >= VM_STACK) goto bad; st[sp] = st[sp - 1]; sp++; break;
+        case OP_DUP: if (sp < 1 || !vm_reserve(&st, &stcap, sp + 1)) goto bad; st[sp] = st[sp - 1]; sp++; break;
         case OP_ADD: if (sp < 2) goto bad; { int64_t b = st[--sp]; st[sp - 1] = (int64_t)((uint64_t)st[sp - 1] + (uint64_t)b); } break;
         case OP_SUB: if (sp < 2) goto bad; { int64_t b = st[--sp]; st[sp - 1] = (int64_t)((uint64_t)st[sp - 1] - (uint64_t)b); } break;
         case OP_MUL: if (sp < 2) goto bad; { int64_t b = st[--sp]; st[sp - 1] = (int64_t)((uint64_t)st[sp - 1] * (uint64_t)b); } break;
@@ -174,7 +200,7 @@ static int64_t vm_call(uint32_t fidx, const int64_t *args) {
             if (sp < ac) goto bad;
             int64_t r = vm_call(fi, &st[sp - ac]);
             sp -= ac;
-            if (sp >= VM_STACK) goto bad;
+            if (!vm_reserve(&st, &stcap, sp + 1)) goto bad;
             st[sp++] = r;
             break;
         }
@@ -185,11 +211,12 @@ static int64_t vm_call(uint32_t fidx, const int64_t *args) {
             int ac = cyanrt_argc[ni];
             int64_t r = cyanrt_native((int)ni, &st[sp - ac], ac);
             sp -= ac;
-            if (sp >= VM_STACK) goto bad;
+            if (!vm_reserve(&st, &stcap, sp + 1)) goto bad;
             st[sp++] = r;
             break;
         }
         case OP_RET:
+            fr->st = st; fr->cap = stcap;
             g_depth--;
             return sp > 0 ? st[--sp] : 0;
         case OP_NEWARR: {
@@ -219,6 +246,7 @@ static int64_t vm_call(uint32_t fidx, const int64_t *args) {
             break;
         }
         case OP_HALT:
+            fr->st = st; fr->cap = stcap;
             g_depth--;
             return 0;
         default:
@@ -226,6 +254,7 @@ static int64_t vm_call(uint32_t fidx, const int64_t *args) {
             goto bad;
         }
     }
+    fr->st = st; fr->cap = stcap;
     g_depth--;
     return 0;
 bad:

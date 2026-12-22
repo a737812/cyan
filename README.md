@@ -103,6 +103,14 @@ int main() {
 完整语法见 [docs/language.md](docs/language.md)，字节码规范见 [docs/bytecode.md](docs/bytecode.md)。
 `examples/` 下有可直接运行的示例：`hello` `fib` `fizzbuzz` `primes` `sort` `wordcount` `palindrome`。
 
+## 兼容性与迁移
+
+> **⚠ 破坏性变更（v1.0.1 起）**：数组越界（读或写）以前静默返回 0 / 忽略写，现在会触发 runtime trap
+> （stderr `cyan: runtime error: array index out of bounds`，退出码 70）。**Aether OS 里现存的 `.a` 程序
+> 若存在越界访问，重新编译后将从“静默错值”变为“当场终止”**，升级前请检查下标边界。
+> 除零/取模零、递归超过 2000 帧、`const` 赋值、`string` 共享可变缓冲区等语义变化与逐项迁移建议，
+> 见 [docs/language.md §12](docs/language.md#12-从-aether-c--v100-迁移破坏性变更)。
+
 ## 目录结构
 
 ```
