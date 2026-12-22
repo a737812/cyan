@@ -1,0 +1,21 @@
+; print numbers 1..5 using a loop
+.globals 0
+.func main 2 0
+  push 1
+  store 0
+loop:
+  load 0
+  push 5
+  gt
+  jnz done
+  load 0
+  calln 1
+  load 0
+  push 1
+  add
+  store 0
+  jmp loop
+done:
+  push 0
+  ret
+.end

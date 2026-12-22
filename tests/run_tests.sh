@@ -1,0 +1,141 @@
+#!/usr/bin/env bash
+# Cyan test runner: compiles every tests/cases/*.cy and runs it on the
+# interpreter, the JIT and the AOT backend, comparing stdout byte-for-byte
+# against the matching .out file. Also checks the diagnostics in tests/errors.
+set -u
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+BIN="${CYAN_BIN:-$ROOT/build}"
+RUN="${CYAN_RUNNER:-}"   # optional emulator prefix, e.g. "qemu-aarch64 -L /usr/aarch64-linux-gnu"
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+
+pass=0
+fail=0
+skip=0
+ok()   { pass=$((pass + 1)); }
+bad()  { fail=$((fail + 1)); printf '  FAIL: %s\n' "$1"; }
+
+run_backend() { # name prog outfile args... (stdin from $STDIN_FILE)
+    local name="$1" prog="$2" out="$3"; shift 3
+    if [ -n "${STDIN_FILE:-}" ]; then
+        if [ "$name" = "interp" ]; then
+            CYAN_JIT=0 $RUN "$BIN/cyanvm" "$prog" "$@" <"$STDIN_FILE" >"$out" 2>"$TMP/err"
+        elif [ "$name" = "jit" ]; then
+            $RUN "$BIN/cyanvm" "$prog" "$@" <"$STDIN_FILE" >"$out" 2>"$TMP/err"
+        else
+            $RUN "$prog" "$@" <"$STDIN_FILE" >"$out" 2>"$TMP/err"
+        fi
+    else
+        if [ "$name" = "interp" ]; then
+            CYAN_JIT=0 $RUN "$BIN/cyanvm" "$prog" "$@" </dev/null >"$out" 2>"$TMP/err"
+        elif [ "$name" = "jit" ]; then
+            $RUN "$BIN/cyanvm" "$prog" "$@" </dev/null >"$out" 2>"$TMP/err"
+        else
+            $RUN "$prog" "$@" </dev/null >"$out" 2>"$TMP/err"
+        fi
+    fi
+}
+
+HAVE_AOT=0
+if [ -z "${CYAN_NO_AOT:-}" ] && { command -v gcc >/dev/null 2>&1 || command -v cc >/dev/null 2>&1 || command -v clang >/dev/null 2>&1; }; then
+    HAVE_AOT=1
+fi
+
+echo "== language tests =="
+for src in "$ROOT"/tests/cases/*.cy; do
+    name="$(basename "$src" .cy)"
+    [ "$name" = "preproc_inc" ] && continue
+    exp="$ROOT/tests/cases/$name.out"
+    cyb="$TMP/$name.cyb"
+    args=()
+    if [ -f "$ROOT/tests/cases/$name.args" ]; then
+        # shellcheck disable=SC2207
+        args=($(cat "$ROOT/tests/cases/$name.args"))
+    fi
+    STDIN_FILE=""
+    [ -f "$ROOT/tests/cases/$name.in" ] && STDIN_FILE="$ROOT/tests/cases/$name.in"
+
+    if ! $RUN "$BIN/cyanc" "$src" -o "$cyb" 2>"$TMP/cerr"; then
+        bad "$name: compile failed: $(cat "$TMP/cerr")"
+        continue
+    fi
+    case_fail=0
+
+    run_backend interp "$cyb" "$TMP/$name.interp" "${args[@]}"
+    if ! diff -u "$exp" "$TMP/$name.interp" >"$TMP/diff" 2>&1; then
+        bad "$name [interp]"; head -20 "$TMP/diff" | sed 's/^/    /'; case_fail=1
+    fi
+
+    run_backend jit "$cyb" "$TMP/$name.jit" "${args[@]}"
+    if ! diff -u "$exp" "$TMP/$name.jit" >"$TMP/diff" 2>&1; then
+        bad "$name [jit]"; head -20 "$TMP/diff" | sed 's/^/    /'; case_fail=1
+    fi
+
+    if [ "$HAVE_AOT" = 1 ]; then
+        if $RUN "$BIN/cyanaot" "$cyb" -o "$TMP/$name.bin" >/dev/null 2>"$TMP/aerr"; then
+            run_backend aot "$TMP/$name.bin" "$TMP/$name.aot" "${args[@]}"
+            if ! diff -u "$exp" "$TMP/$name.aot" >"$TMP/diff" 2>&1; then
+                bad "$name [aot]"; head -20 "$TMP/diff" | sed 's/^/    /'; case_fail=1
+            fi
+        else
+            bad "$name [aot compile]: $(cat "$TMP/aerr")"; case_fail=1
+        fi
+    else
+        skip=$((skip + 1))
+    fi
+    if [ "$case_fail" = 0 ]; then
+        ok
+        echo "  ok   $name"
+    fi
+done
+
+echo "== error diagnostics =="
+for src in "$ROOT"/tests/errors/*.cy; do
+    name="$(basename "$src" .cy)"
+    pat="$(cat "$ROOT/tests/errors/$name.err")"
+    if $RUN "$BIN/cyanc" "$src" -o "$TMP/$name.cyb" >/dev/null 2>"$TMP/errout"; then
+        bad "errors/$name: compiled successfully but an error was expected"
+    elif ! grep -qF -- "$pat" "$TMP/errout"; then
+        bad "errors/$name: stderr did not contain '$pat': $(cat "$TMP/errout")"
+    else
+        ok
+        echo "  ok   errors/$name"
+    fi
+done
+
+echo "== bytecode assembler =="
+for src in "$ROOT"/tests/asm/*.cya; do
+    [ -e "$src" ] || continue
+    name="$(basename "$src" .cya)"
+    exp="$ROOT/tests/asm/$name.out"
+    if ! $RUN "$BIN/cyanas" "$src" -o "$TMP/$name.cyb" 2>"$TMP/aerr"; then
+        bad "asm/$name: assemble failed: $(cat "$TMP/aerr")"
+        continue
+    fi
+    $RUN "$BIN/cyanvm" "$TMP/$name.cyb" >"$TMP/$name.out" 2>"$TMP/aerr"
+    if diff -u "$exp" "$TMP/$name.out" >"$TMP/diff" 2>&1; then
+        ok; echo "  ok   asm/$name"
+    else
+        bad "asm/$name"; head -10 "$TMP/diff" | sed 's/^/    /'
+    fi
+done
+
+echo "== bytecode loader robustness =="
+if [ -f "$TMP/hello.cyb" ]; then
+    printf 'CYAN\001\000\000\000\377\377\377\377' >"$TMP/trunc.cyb"
+    if $RUN "$BIN/cyanvm" "$TMP/trunc.cyb" >/dev/null 2>&1; then
+        bad "truncated bytecode was accepted"
+    else
+        ok; echo "  ok   truncated header rejected"
+    fi
+    printf 'AEBC\001\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000' >"$TMP/oldmagic.cyb"
+    if $RUN "$BIN/cyanvm" "$TMP/oldmagic.cyb" >/dev/null 2>&1; then
+        bad "foreign bytecode magic was accepted"
+    else
+        ok; echo "  ok   foreign magic rejected"
+    fi
+fi
+
+echo
+echo "passed: $pass   failed: $fail   (aot skipped for $skip cases)"
+[ "$fail" = 0 ]

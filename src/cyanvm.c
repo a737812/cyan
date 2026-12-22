@@ -1,0 +1,284 @@
+/* cyanvm — Cyan bytecode interpreter
+ * usage: avm run app.abc [args...] | avm app.abc [args...] | avm --dis app.abc
+ */
+#include "cyan.h"
+#include "cyanrt.h"
+#include "cyanjit.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+
+static CybProgram g_prog;
+static int64_t *g_globals = NULL;
+static int g_depth = 0;
+
+/* argument count per native index 0..31 */
+
+static int32_t rd_i32(const uint8_t *c) {
+    return (int32_t)((uint32_t)c[0] | ((uint32_t)c[1] << 8) | ((uint32_t)c[2] << 16) | ((uint32_t)c[3] << 24));
+}
+static uint32_t rd_u32(const uint8_t *c) { return (uint32_t)rd_i32(c); }
+static uint16_t rd_u16(const uint8_t *c) { return (uint16_t)(c[0] | (c[1] << 8)); }
+
+#define VM_STACK 1024
+#define VM_LOCALS 256
+#define VM_MAX_DEPTH 2000
+
+static int64_t vm_call(uint32_t fidx, const int64_t *args) {
+    if (fidx >= g_prog.nfunc) { fprintf(stderr, "cyanvm: bad function index %u\n", fidx); return 0; }
+    if (g_depth >= VM_MAX_DEPTH) { fprintf(stderr, "cyanvm: stack overflow (recursion too deep)\n"); _exit(70); }
+    g_depth++;
+    CybFunc *fn = &g_prog.funcs[fidx];
+    int64_t locals[VM_LOCALS];
+    int64_t st[VM_STACK];
+    int sp = 0;
+    uint32_t pc = 0, n = fn->code_len;
+    const uint8_t *c = fn->code;
+    int i, np = fn->nparams;
+    if (np > VM_LOCALS) np = VM_LOCALS;
+    for (i = 0; i < np; i++) locals[i] = args ? args[i] : 0;
+    for (i = np; i < VM_LOCALS; i++) locals[i] = 0;
+
+    while (pc < n) {
+        uint8_t op = c[pc++];
+        switch (op) {
+        case OP_NOP: break;
+        case OP_PUSH: {
+            if (pc + 4 > n) goto bad;
+            int32_t v = rd_i32(c + pc); pc += 4;
+            if (sp >= VM_STACK) goto bad;
+            st[sp++] = v;
+            break;
+        }
+        case OP_PUSHS: {
+            if (pc + 4 > n) goto bad;
+            uint32_t idx = rd_u32(c + pc); pc += 4;
+            if (idx >= g_prog.nconst) goto bad;
+            if (sp >= VM_STACK) goto bad;
+            st[sp++] = (int64_t)(intptr_t)g_prog.consts[idx];
+            break;
+        }
+        case OP_LOAD: {
+            if (pc + 2 > n) goto bad;
+            uint16_t slot = rd_u16(c + pc); pc += 2;
+            if (slot >= VM_LOCALS || sp >= VM_STACK) goto bad;
+            st[sp++] = locals[slot];
+            break;
+        }
+        case OP_STORE: {
+            if (pc + 2 > n) goto bad;
+            uint16_t slot = rd_u16(c + pc); pc += 2;
+            if (slot >= VM_LOCALS || sp < 1) goto bad;
+            locals[slot] = st[--sp];
+            break;
+        }
+        case OP_GLOAD: {
+            if (pc + 4 > n) goto bad;
+            uint32_t idx = rd_u32(c + pc); pc += 4;
+            if (idx >= g_prog.nglob || sp >= VM_STACK) goto bad;
+            st[sp++] = g_globals[idx];
+            break;
+        }
+        case OP_GSTORE: {
+            if (pc + 4 > n) goto bad;
+            uint32_t idx = rd_u32(c + pc); pc += 4;
+            if (idx >= g_prog.nglob || sp < 1) goto bad;
+            g_globals[idx] = st[--sp];
+            break;
+        }
+        case OP_POP: if (sp < 1) goto bad; sp--; break;
+        case OP_DUP: if (sp < 1 || sp >= VM_STACK) goto bad; st[sp] = st[sp - 1]; sp++; break;
+        case OP_ADD: if (sp < 2) goto bad; { int64_t b = st[--sp]; st[sp - 1] = (int64_t)((uint64_t)st[sp - 1] + (uint64_t)b); } break;
+        case OP_SUB: if (sp < 2) goto bad; { int64_t b = st[--sp]; st[sp - 1] = (int64_t)((uint64_t)st[sp - 1] - (uint64_t)b); } break;
+        case OP_MUL: if (sp < 2) goto bad; { int64_t b = st[--sp]; st[sp - 1] = (int64_t)((uint64_t)st[sp - 1] * (uint64_t)b); } break;
+        case OP_DIV: if (sp < 2) goto bad; { int64_t b = st[--sp]; st[sp - 1] = b ? st[sp - 1] / b : 0; } break;
+        case OP_MOD: if (sp < 2) goto bad; { int64_t b = st[--sp]; st[sp - 1] = b ? st[sp - 1] % b : 0; } break;
+        case OP_NEG: if (sp < 1) goto bad; st[sp - 1] = (int64_t)(-(uint64_t)st[sp - 1]); break;
+        case OP_BAND: if (sp < 2) goto bad; { int64_t b = st[--sp]; st[sp - 1] &= b; } break;
+        case OP_BOR: if (sp < 2) goto bad; { int64_t b = st[--sp]; st[sp - 1] |= b; } break;
+        case OP_BNOT: if (sp < 1) goto bad; st[sp - 1] = ~st[sp - 1]; break;
+        case OP_BXOR: if (sp < 2) goto bad; { int64_t b = st[--sp]; st[sp - 1] ^= b; } break;
+        case OP_SHL: if (sp < 2) goto bad; { int64_t b = st[--sp]; st[sp - 1] = (int64_t)((uint64_t)st[sp - 1] << ((uint64_t)b & 63)); } break;
+        case OP_SHR: if (sp < 2) goto bad; { int64_t b = st[--sp]; st[sp - 1] = st[sp - 1] >> ((uint64_t)b & 63); } break;
+        case OP_EQ: if (sp < 2) goto bad; { int64_t b = st[--sp]; st[sp - 1] = (st[sp - 1] == b); } break;
+        case OP_NE: if (sp < 2) goto bad; { int64_t b = st[--sp]; st[sp - 1] = (st[sp - 1] != b); } break;
+        case OP_LT: if (sp < 2) goto bad; { int64_t b = st[--sp]; st[sp - 1] = (st[sp - 1] < b); } break;
+        case OP_LE: if (sp < 2) goto bad; { int64_t b = st[--sp]; st[sp - 1] = (st[sp - 1] <= b); } break;
+        case OP_GT: if (sp < 2) goto bad; { int64_t b = st[--sp]; st[sp - 1] = (st[sp - 1] > b); } break;
+        case OP_GE: if (sp < 2) goto bad; { int64_t b = st[--sp]; st[sp - 1] = (st[sp - 1] >= b); } break;
+        case OP_LNOT: if (sp < 1) goto bad; st[sp - 1] = !st[sp - 1]; break;
+        case OP_JMP: {
+            if (pc + 4 > n) goto bad;
+            int32_t rel = rd_i32(c + pc); pc += 4;
+            int64_t tgt = (int64_t)pc + rel;
+            if (tgt < 0 || tgt > (int64_t)n) goto bad;
+            pc = (uint32_t)tgt;
+            break;
+        }
+        case OP_JZ: {
+            if (pc + 4 > n || sp < 1) goto bad;
+            int32_t rel = rd_i32(c + pc); pc += 4;
+            int64_t v = st[--sp];
+            if (v == 0) {
+                int64_t tgt = (int64_t)pc + rel;
+                if (tgt < 0 || tgt > (int64_t)n) goto bad;
+                pc = (uint32_t)tgt;
+            }
+            break;
+        }
+        case OP_JNZ: {
+            if (pc + 4 > n || sp < 1) goto bad;
+            int32_t rel = rd_i32(c + pc); pc += 4;
+            int64_t v = st[--sp];
+            if (v != 0) {
+                int64_t tgt = (int64_t)pc + rel;
+                if (tgt < 0 || tgt > (int64_t)n) goto bad;
+                pc = (uint32_t)tgt;
+            }
+            break;
+        }
+        case OP_CALL: {
+            if (pc + 4 > n) goto bad;
+            uint32_t fi = rd_u32(c + pc); pc += 4;
+            if (fi >= g_prog.nfunc) goto bad;
+            int ac = g_prog.funcs[fi].nparams;
+            if (sp < ac) goto bad;
+            int64_t r = vm_call(fi, &st[sp - ac]);
+            sp -= ac;
+            if (sp >= VM_STACK) goto bad;
+            st[sp++] = r;
+            break;
+        }
+        case OP_CALLN: {
+            if (pc + 4 > n) goto bad;
+            uint32_t ni = rd_u32(c + pc); pc += 4;
+            if (ni >= NAT_COUNT || sp < cyanrt_argc[ni]) goto bad;
+            int ac = cyanrt_argc[ni];
+            int64_t r = cyanrt_native((int)ni, &st[sp - ac], ac);
+            sp -= ac;
+            if (sp >= VM_STACK) goto bad;
+            st[sp++] = r;
+            break;
+        }
+        case OP_RET:
+            g_depth--;
+            return sp > 0 ? st[--sp] : 0;
+        case OP_NEWARR: {
+            if (sp < 1) goto bad;
+            st[sp - 1] = (int64_t)(intptr_t)rt_newarr(st[sp - 1]);
+            break;
+        }
+        case OP_ALOAD: {
+            if (sp < 2) goto bad;
+            int64_t idx = st[--sp];
+            int64_t arr = st[--sp];
+            st[sp++] = rt_arr_get((const int64_t *)(intptr_t)arr, idx);
+            break;
+        }
+        case OP_ASTORE: {
+            if (sp < 3) goto bad;
+            int64_t v = st[--sp];
+            int64_t idx = st[--sp];
+            int64_t arr = st[--sp];
+            rt_arr_set((int64_t *)(intptr_t)arr, idx, v);
+            break;
+        }
+        case OP_ALEN: {
+            if (sp < 1) goto bad;
+            int64_t arr = st[--sp];
+            st[sp++] = rt_arr_len((const int64_t *)(intptr_t)arr);
+            break;
+        }
+        case OP_HALT:
+            g_depth--;
+            return 0;
+        default:
+            fprintf(stderr, "cyanvm: illegal opcode 0x%02x at pc=%u in %s\n", op, pc - 1, fn->name);
+            goto bad;
+        }
+    }
+    g_depth--;
+    return 0;
+bad:
+    fprintf(stderr, "cyanvm: invalid bytecode in function %s (pc=%u)\n", fn->name, pc);
+    _exit(70);
+}
+
+static const char *opnames[0x60] = {
+    [OP_NOP]="nop", [OP_PUSH]="push", [OP_PUSHS]="pushs", [OP_LOAD]="load", [OP_STORE]="store",
+    [OP_GLOAD]="gload", [OP_GSTORE]="gstore", [OP_POP]="pop", [OP_DUP]="dup",
+    [OP_ADD]="add", [OP_SUB]="sub", [OP_MUL]="mul", [OP_DIV]="div", [OP_MOD]="mod", [OP_NEG]="neg",
+    [OP_BAND]="band", [OP_BOR]="bor", [OP_BNOT]="bnot", [OP_BXOR]="bxor", [OP_SHL]="shl", [OP_SHR]="shr",
+    [OP_EQ]="eq", [OP_NE]="ne", [OP_LT]="lt", [OP_LE]="le", [OP_GT]="gt", [OP_GE]="ge", [OP_LNOT]="lnot",
+    [OP_JMP]="jmp", [OP_JZ]="jz", [OP_JNZ]="jnz", [OP_CALL]="call", [OP_CALLN]="calln", [OP_RET]="ret",
+    [OP_NEWARR]="newarr", [OP_ALOAD]="aload", [OP_ASTORE]="astore", [OP_ALEN]="alen", [OP_HALT]="halt"
+};
+
+static void disasm(CybProgram *p) {
+    printf("; CYAN bytecode: %u functions, %u consts, %u globals, entry=%u\n",
+           p->nfunc, p->nconst, p->nglob, p->entry);
+    printf("; CYAN v%d  consts=%u funcs=%u globals=%u entry=%u\n", CYB_VERSION, p->nconst, p->nfunc, p->nglob, p->entry);
+    for (uint32_t i = 0; i < p->nconst; i++) printf("; const[%u] = \"%s\"\n", i, p->consts[i]);
+    for (uint32_t f = 0; f < p->nfunc; f++) {
+        CybFunc *fn = &p->funcs[f];
+        printf("\n.func %s locals=%u params=%u\n", fn->name, fn->nlocals, fn->nparams);
+        uint32_t pc = 0;
+        while (pc < fn->code_len) {
+            uint32_t at = pc;
+            uint8_t op = fn->code[pc++];
+            const char *nm = (op < 0x60 && opnames[op]) ? opnames[op] : "???";
+            printf("  %4u: %-8s", at, nm);
+            if (op == OP_PUSH || op == OP_JMP || op == OP_JZ || op == OP_JNZ) {
+                if (pc + 4 <= fn->code_len) { printf(" %d", rd_i32(fn->code + pc)); pc += 4; }
+            } else if (op == OP_PUSHS || op == OP_GLOAD || op == OP_GSTORE || op == OP_CALL || op == OP_CALLN) {
+                if (pc + 4 <= fn->code_len) { printf(" %u", rd_u32(fn->code + pc)); pc += 4; }
+            } else if (op == OP_LOAD || op == OP_STORE) {
+                if (pc + 2 <= fn->code_len) { printf(" %u", rd_u16(fn->code + pc)); pc += 2; }
+            }
+            printf("\n");
+        }
+    }
+}
+
+/* Interpreter fallback used by the JIT for functions it cannot compile (and for
+ * non-x86_64 builds). The old "fork /usr/bin/aot and exec the cached ELF" flow is
+ * gone: x86_64 programs are translated to machine code in-process by jit_x64.c.
+ * Disable the JIT with CYAN_JIT=0. */
+static int64_t interp_call(uint32_t fidx, const int64_t *args) {
+    return vm_call(fidx, args);
+}
+
+int main(int argc, char **argv) {
+    int argi = 1;
+    int dis = 0;
+    if (argc >= 2 && strcmp(argv[1], "--dis") == 0) { dis = 1; argi = 2; }
+    else if (argc >= 2 && strcmp(argv[1], "run") == 0) argi = 2;
+    else if (argc >= 2 && (strcmp(argv[1], "-v") == 0 || strcmp(argv[1], "--version") == 0)) {
+        printf("cyanvm %s\n", CYAN_VERSION);
+        return 0;
+    }
+    else if (argc >= 2 && (strcmp(argv[1], "-h") == 0 || strcmp(argv[1], "--help") == 0)) {
+        printf("usage: cyanvm [run] <program.cyb> [args...]\n"
+               "       cyanvm --dis <program.cyb>\n"
+               "       cyanvm --version\n"
+               "env:   CYAN_JIT=0 to force the interpreter, CYAN_JIT_DUMP=1 to dump jit code\n");
+        return 0;
+    }
+    if (argi >= argc) {
+        fprintf(stderr, "usage: cyanvm [run] <program.cyb> [args...]\n");
+        return 2;
+    }
+    if (cyb_load(argv[argi], &g_prog) < 0) return 1;
+    if (dis) { disasm(&g_prog); return 0; }
+    g_globals = (int64_t *)calloc(g_prog.nglob ? g_prog.nglob : 1, sizeof(int64_t));
+    cyanrt_init(argc - argi - 1, argv + argi + 1);
+    jit_set_interp(interp_call);
+    int64_t r = 0;
+    if (!jit_run(&g_prog, g_globals, g_prog.entry, &r)) r = vm_call(g_prog.entry, NULL);
+    fflush(stdout);
+    return (int)(r & 0xff);
+}

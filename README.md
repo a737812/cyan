@@ -1,2 +1,125 @@
-# cyan
-Cyan — a fast, self-contained C-subset language: compiler, bytecode VM with x86_64/AArch64 JIT, and AOT compiler. Zero dependencies.
+# Cyan
+
+**Cyan** 是一个自包含、零依赖、速度优先的系统级编程语言：语法是精炼的 C 子集（并做了大量现代化补全），
+编译成紧凑的 **Cyan 字节码（`.cyb`）**，由三种后端执行：
+
+- `cyanvm` — 栈式字节码虚拟机，内含 **x86_64 / AArch64 机器码 JIT**（进程内直接生成原生代码）
+- `cyanaot` — 提前编译（AOT）：`.cyb` → C → 本机 ELF 可执行文件（内置运行时，单个二进制即可工作）
+- `cyanc` — 编译器：`.cy` → `.cyb`（内建预处理器）
+- `cyanas` — 字节码汇编器：`.cya` → `.cyb`
+
+> Cyan 的前身是 Aether Linux 的 Aether-C 运行时（AetherRT）。现已独立成库、独立维护、独立发版，
+> 目标是把这门语言打磨成「小而全、快而稳」的最强 C 子集语言。
+
+```
+$ cyanc hello.cy -o hello.cyb
+$ cyanvm hello.cyb
+Hello, Cyan!
+```
+
+## 特性
+
+- **极简工具链**：只有 C 编译器 + `make`，没有外部依赖（连 AOT 运行时都内嵌在 `cyanaot` 里）
+- **三种执行后端一致性**：解释器 / JIT / AOT 由同一套测试逐字节比对输出
+- **完整的数据模型**：`int`（64 位）、`string`、`strings`（字符串数组）、`int a[N]`、`bool`，全局变量与数组
+- **现代控制流**：`if/else`、`while`、`for`、`do..while`、`switch/case/default`（含贯穿与 `break`/`continue`）、
+  三元 `?:`、`break`/`continue`、递归
+- **表达式**：全部 C 优先级算术/位运算/比较/逻辑运算（`&&` `||` 短路）、复合赋值
+  `+= -= *= /= %= &= |= ^= <<= >>=`、前后缀 `++`/`--`、字符字面量 `'A'`、`\xHH` 转义
+- **字符串友好**：`+` 拼接、`==` 比较、`+=` 追加，`str_find/str_replace/str_split/str_upper/str_lower/str_trim/...`
+- **预处理器**：`#include "file"`、`#define NAME VALUE`、`#undef`、`#error`，带精确的 `file:line` 诊断
+- **标准内建库**：字符串、数学（`abs/min/max/pow_i/isqrt/gcd`）、文件（`file_read/file_write`）、
+  参数（`arg_count/arg_get`）、`read_line`、`time_ms`、`rand`、`getenv`、`exit`
+- **清晰的字节码**：35 条指令、单字节操作码 + 小端操作数，`cyanvm --dis` 可反汇编
+- **健壮的加载器**：越界/截断/魔数校验，VM 栈溢出保护，除零安全
+
+## 构建
+
+```bash
+make            # 生成 build/cyanc build/cyanvm build/cyanaot build/cyanas
+make test       # 运行全部语言测试（解释器 + JIT + AOT 三方比对）
+make install    # 安装到 /usr/bin（可加 DESTDIR=）
+```
+
+只依赖：C 编译器（gcc/clang/tcc）+ `python3`（仅用于把运行时源码内嵌进 `cyanaot`）。
+
+## 用法
+
+```bash
+cyanc prog.cy -o prog.cyb        # 编译（省略 -o 时默认同名 .cyb）
+cyanc -E prog.cy                 # 只预处理
+cyanvm prog.cyb [args...]        # 运行（JIT 默认开启；CYAN_JIT=0 强制解释器）
+cyanvm --dis prog.cyb            # 反汇编
+cyanaot prog.cyb -o prog         # 提前编译为本机可执行文件
+cyanas prog.cya -o prog.cyb      # 从字节码汇编
+```
+
+环境变量：
+
+| 变量 | 作用 |
+|---|---|
+| `CYAN_JIT=0` | 禁用 JIT，强制用解释器 |
+| `CYAN_JIT_DUMP=1` | 打印 JIT 生成的机器码（调试） |
+| `CYAN_NO_AOT=1` | `tests/run_tests.sh` 跳过 AOT 测试 |
+| `CYAN_BIN=dir` | 测试脚本使用的产物目录（默认 `build/`） |
+| `AOT_CC=cc` | `cyanaot` 指定 C 编译器（默认找 tcc/gcc/cc） |
+
+## 语言速览
+
+```c
+#include "util.cy"
+#define LIMIT 10
+
+int counter = 0;
+int table[8];
+
+bool is_even(int n) { return n % 2 == 0; }
+
+int main() {
+    string name = "Cyan";
+    print("Hello, " + name);
+
+    for (int i = 0; i < LIMIT; i++) {
+        if (i % 3 == 0) continue;
+        counter += i;
+    }
+
+    switch (counter) {
+        case 27: print("twenty-seven"); break;
+        default: print(counter);
+    }
+
+    strings parts = str_split("a,b,c", ",");
+    for (int i = 0; i < arr_len(parts); i++) puts(parts[i] + " ");
+
+    print(counter > 20 ? "big" : "small");
+    return 0;
+}
+```
+
+完整语法见 [docs/language.md](docs/language.md)，字节码规范见 [docs/bytecode.md](docs/bytecode.md)。
+`examples/` 下有可直接运行的示例：`hello` `fib` `fizzbuzz` `primes` `sort` `wordcount` `palindrome`。
+
+## 目录结构
+
+```
+include/    cyan.h（字节码定义与加载器）、cyanrt.h（运行时 ABI）、cyan_libc.h、cyanjit.h
+src/        cyanc.c cyanvm.c cyanrt.c cyanjit_x64.c cyanjit_arm64.c cyanaot.c cyanas.c bytecode.c
+tests/      run_tests.sh + cases/*.cy（含期望输出）+ errors/*.cy（诊断用例）
+examples/   示例程序
+docs/       language.md、bytecode.md
+tools/      gen_embed.py（把运行时内嵌进 cyanaot）
+```
+
+## 测试
+
+`bash tests/run_tests.sh` 会：
+
+1. 对 `tests/cases/*.cy` 逐一编译，分别在**解释器**、**JIT**、**AOT** 三种后端运行并比对期望输出；
+2. 检查 `tests/errors/*.cy` 的诊断信息（`file:line: error: ...`）；
+3. 校验字节码加载器拒绝截断/错误魔数的文件。
+4. CI 还会交叉编译 AArch64 并用 QEMU 跑同一套测试（覆盖 ARM64 JIT 后端）。
+
+## 许可
+
+[Apache License 2.0](LICENSE)

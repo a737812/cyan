@@ -1,0 +1,105 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-test:
+    name: build & test (x86_64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build tools
+        run: make
+
+      - name: Language tests (interpreter + JIT + AOT)
+        run: bash tests/run_tests.sh
+
+      - name: Examples smoke test
+        run: |
+          rc=0
+          for f in examples/*.cy; do
+            n=$(basename "$f" .cy)
+            build/cyanc "$f" -o "/tmp/$n.cyb" || { rc=1; continue; }
+            build/cyanvm "/tmp/$n.cyb" > "/tmp/$n.jit" || rc=1
+            CYAN_JIT=0 build/cyanvm "/tmp/$n.cyb" > "/tmp/$n.i" || rc=1
+            diff -u "/tmp/$n.i" "/tmp/$n.jit" || rc=1
+            echo "example $n ok"
+          done
+          exit $rc
+
+      - name: Build with clang
+        run: make clean && make CC=clang && bash tests/run_tests.sh
+
+  arm64-cross:
+    name: build & test (aarch64, QEMU)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install cross toolchain and QEMU
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gcc-aarch64-linux-gnu qemu-user-static
+
+      - name: Build for aarch64
+        run: make CC=aarch64-linux-gnu-gcc BUILD=build-arm64
+
+      - name: Run tests under QEMU (interpreter + ARM64 JIT)
+        env:
+          CYAN_BIN: build-arm64
+          CYAN_RUNNER: qemu-aarch64-static -L /usr/aarch64-linux-gnu
+          CYAN_NO_AOT: "1"
+        run: bash tests/run_tests.sh
+
+  release:
+    name: Release binaries
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-test, arm64-cross]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install cross toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gcc-aarch64-linux-gnu
+
+      - name: Build x86_64
+        run: make BUILD=build-x64 CFLAGS="-O2"
+
+      - name: Build aarch64
+        run: make CC=aarch64-linux-gnu-gcc BUILD=build-arm64 CFLAGS="-O2"
+
+      - name: Package
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          for a in x64 arm64; do
+            dir="dist/cyan-${TAG}-linux-$a"
+            mkdir -p "$dir"
+            cp "build-$a/cyanc" "build-$a/cyanvm" "build-$a/cyanaot" "build-$a/cyanas" "$dir/"
+            cp README.md LICENSE "$dir/"
+            tar -C dist -czf "dist/cyan-${TAG}-linux-$a.tar.gz" "cyan-${TAG}-linux-$a"
+          done
+          (cd dist && sha256sum *.tar.gz > SHA256SUMS)
+          ls -l dist
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          NOTES="Cyan ${TAG} — C-subset language with bytecode VM, x86_64/AArch64 JIT and AOT compiler. Binaries for Linux x86_64 and aarch64 are attached (cyanc, cyanvm, cyanaot, cyanas)."
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --title "Cyan ${TAG}" --notes "${NOTES}"
+          fi
+          gh release upload "$TAG" --clobber dist/*.tar.gz dist/SHA256SUMS

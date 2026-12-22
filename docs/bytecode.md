@@ -1,0 +1,166 @@
+# Cyan 字节码规范（CYB v1）
+
+Cyan 程序以 `.cyb` 文件分发，由 `cyanvm`（解释器 / JIT）执行，或由 `cyanaot` 翻译为原生可执行文件。
+本文档描述文件格式、指令集与运行时 ABI —— 它们共同构成 `1.0` 版的稳定接口。
+
+## 1. 类型模型
+
+运行时所有值统一为 64 位有符号整数：
+
+- `int`：整数
+- `string`：`char*` 指针（堆上分配，长度以 NUL 结尾，运行时从不释放）
+- `array`：`int64*` 指针，元素前面一个槽位存长度（`arr[-1] == len`），元素为 `int64`
+- `strings`：字符串数组，即元素为字符串指针的 `array`
+- 类型由编译器静态跟踪，运行时不做动态类型检查
+
+## 2. 文件格式
+
+全部小端：
+
+```
+偏移  大小  内容
+0     4     魔数 "CYAN"
+4     2     版本 = 1
+6     2     标志 = 0
+8     4     常量池数 nconst
+12    4     函数数 nfunc
+16    4     全局变量数 nglob
+20    4     入口函数索引 entry（编译器生成的 __init__）
+24    ...   常量池：nconst 个 [u32 len][bytes]
+...   ...   函数表：nfunc 个：
+               [u32 name_len][name]
+               [u16 nlocals][u16 nparams]
+               [u32 code_len][code...]
+```
+
+加载器（`bytecode.c`）的校验：文件 ≥ 24 字节、魔数为 `CYAN`、版本为 1、`nconst/nfunc ≤ 100000`、
+`nglob ≤ 1000000`、`code_len ≤ 16 MiB`、entry 在范围内；任何越界都返回错误而不是崩溃。
+
+## 3. 指令集
+
+每条指令 1 字节操作码，后跟小端操作数。`rel32` 为相对**下一条指令**的有符号偏移。
+栈最大 1024 槽（VM 检查溢出）。
+
+| 码 | 助记符 | 操作数 | 语义 |
+|---|---|---|---|
+| 0x00 | `nop` | | — |
+| 0x01 | `push i32` | i32 | 压入常量（符号扩展为 64 位） |
+| 0x02 | `pushs idx` | u32 | 压入常量池字符串句柄 |
+| 0x03 | `load slot` | u16 | 压入局部变量 |
+| 0x04 | `store slot` | u16 | 弹出到局部变量 |
+| 0x05 | `gload idx` | u32 | 压入全局变量 |
+| 0x06 | `gstore idx` | u32 | 弹出到全局变量 |
+| 0x07 | `pop` | | 丢弃栈顶 |
+| 0x08 | `dup` | | 复制栈顶 |
+| 0x10 | `add` | | b=pop, a=pop, push(a+b)（回绕） |
+| 0x11 | `sub` | | a-b（回绕） |
+| 0x12 | `mul` | | a*b（回绕） |
+| 0x13 | `div` | | a/b（除零→0，向零取整） |
+| 0x14 | `mod` | | a%b（除零→0） |
+| 0x15 | `neg` | | -a（回绕） |
+| 0x16 | `band` | | a&b |
+| 0x17 | `bor` | | a\|b |
+| 0x18 | `bnot` | | ~a |
+| 0x19 | `bxor` | | a^b |
+| 0x1a | `shl` | | a<<(b&63) |
+| 0x1b | `shr` | | a>>(b&63)（算术右移） |
+| 0x20 | `eq` | | a==b |
+| 0x21 | `ne` | | a!=b |
+| 0x22 | `lt` | | a<b |
+| 0x23 | `le` | | a<=b |
+| 0x24 | `gt` | | a>b |
+| 0x25 | `ge` | | a>=b |
+| 0x26 | `lnot` | | !a（0→1，非 0→0） |
+| 0x28 | `jmp rel32` | i32 | 跳转 |
+| 0x29 | `jz rel32` | i32 | 弹出；为 0 则跳转 |
+| 0x2a | `jnz rel32` | i32 | 弹出；非 0 则跳转 |
+| 0x30 | `call fidx` | u32 | 调用函数：参数按顺序自栈底向栈顶，弹出参数并压入返回值 |
+| 0x31 | `calln nidx` | u32 | 调用原生函数（见 §4）：弹出 `cyanrt_argc[nidx]` 个参数并压入返回值 |
+| 0x32 | `ret` | | 弹出栈顶作为返回值并返回（栈空返回 0） |
+| 0x40 | `newarr` | | pop 长度 n → push 新数组（元素清零） |
+| 0x41 | `aload` | | pop 下标 i, pop 数组 a → push a[i]（越界得 0） |
+| 0x42 | `astore` | | pop 值 v, pop 下标 i, pop 数组 a → a[i]=v（越界忽略） |
+| 0x43 | `alen` | | pop 数组 a → push 长度 |
+| 0x50 | `halt` | | 结束程序（返回 0） |
+
+比较指令把布尔结果规范化为 0/1。所有整数运算都是回绕的，不产生陷阱（除零 / 越界都被定义为安全值）。
+
+### 汇编语法（`cyanas`）
+
+```
+; 注释
+.globals 2
+.func main 2 0
+  push 42
+  load 0
+  add
+  calln 1        ; print_int
+  push 0
+  ret
+.end
+```
+
+`.func <name> <nlocals> <nparams>` 开始一个函数，`.end` 结束；标签写成 `name:`，跳转指令接受标签名。
+汇编文件以 `.cya` 为后缀，输出与 `cyanc` 相同的 `.cyb` 格式。
+
+## 4. 原生函数表
+
+原生函数编号是 ABI 的一部分（`include/cyanrt.h`）：
+
+| 编号 | 名称 | 参数个数 | 返回值 |
+|---|---|---|---|
+| 0 | `PRINT`（保留） | 1 | 0 |
+| 1 | `print_int` | 1 | int |
+| 2 | `print_str` | 1 | int |
+| 3 | `puts` | 1 | int |
+| 4 | `read_line` | 0 | string |
+| 5 | `str_len` | 1 | int |
+| 6 | `str_concat` | 2 | string |
+| 7 | `str_eq` | 2 | int |
+| 8 | `str_cmp` | 2 | int |
+| 9 | `str_sub` | 3 | string |
+| 10 | `str_find` | 2 | int |
+| 11 | `str_upper` | 1 | string |
+| 12 | `str_lower` | 1 | string |
+| 13 | `str_replace` | 3 | string |
+| 14 | `str_trim` | 1 | string |
+| 15 | `str_split` | 2 | strings |
+| 16 | `char_at` | 2 | int |
+| 17 | `chr` | 1 | string |
+| 18 | `to_int` | 1 | int |
+| 19 | `to_str` | 1 | string |
+| 20 | `abs` | 1 | int |
+| 21 | `min` | 2 | int |
+| 22 | `max` | 2 | int |
+| 23 | `pow_i` | 2 | int |
+| 24 | `isqrt` | 1 | int |
+| 25 | `gcd` | 2 | int |
+| 26 | `time_ms` | 0 | int |
+| 27 | `rand` | 0 | int |
+| 28 | `sleep_ms` | 1 | int |
+| 29 | `exit` | 1 | 不返回 |
+| 30 | `file_read` | 1 | string |
+| 31 | `file_write` | 2 | int |
+| 32 | `getenv` | 1 | string |
+| 33 | `arg_count` | 0 | int |
+| 34 | `arg_get` | 1 | string |
+
+参数个数由 `cyanrt_argc[35]` 给出，解释器、JIT 与 AOT 读取同一张表。
+调用约定：参数在栈上按从左到右排列（最左参数在栈较低处），返回值由运行时压栈。
+
+## 5. 函数调用约定
+
+- 局部槽位：参数占据 `0..nparams-1`，其余局部变量从 `nparams` 开始编号，由编译器静态分配。
+- 调用：`call fidx` 从当前栈顶依次弹出 `nparams` 个值传入被调函数的新帧。
+- 返回值：`ret` 弹出栈顶返回给调用者；调用者将返回值压栈。
+- 解释器使用独立 C 栈递归调用 `vm_call()`，深度上限 2000（超过则报错并以 70 退出）。
+- JIT（`cyanjit_x64.c` / `cyanjit_arm64.c`）在进程内把字节码翻译为机器码；无法编译的函数回退解释器；
+  设置 `CYAN_JIT=0` 可强制纯解释执行。
+- AOT（`cyanaot`）把每个函数翻译成一个 C 函数（`fn_<i>`），附带内嵌的运行时源码编译成本机 ELF；
+  生成的程序以 `cyanrt_init(argc-1, argv+1)` 初始化并调用入口函数。
+
+## 6. 版本与兼容性
+
+- 魔数 `CYAN` + 版本 1 的文件由 1.0 系列所有工具（`cyanc` / `cyanas` / `cyanvm` / `cyanaot`）互认。
+- 新增指令或改变原生函数编号需要提升版本号。
+- 前身 AetherRT 的 `AEBC` 字节码与本规范不兼容（加载器会明确拒绝）。

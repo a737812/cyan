@@ -1,0 +1,192 @@
+# Cyan 语言参考（v1.0）
+
+Cyan 是静态类型、面向过程的编译型语言：源码（`.cy`）由 `cyanc` 一次性编译为字节码（`.cyb`），
+不依赖运行时类型信息。所有值在运行时都是 64 位有符号整数或 64 位句柄（字符串指针、数组指针）。
+类型在编译期静态检查，用于捕获错误并选择正确的操作（如 `+` 对字符串是拼接）。
+
+## 1. 词法
+
+- 标识符：`[A-Za-z_][A-Za-z0-9_]*`
+- 关键字：`int string strings void bool const if else while for do switch case default return break continue true false`
+- 整数字面量：十进制、十六进制 `0x1F`（大小写均可）
+- 字符字面量：`'A'`、`'\n'`、`'\t'`、`'\r'`、`'\0'`、`'\\'`、`'\''`、`'\"'`、`'\xHH'`（值为字符码，即 `int`）
+- 字符串字面量：`"..."`，支持 `\n \t \0 \\ \"` 转义；最长 255 字节
+- 注释：`// 行注释`、`/* 块注释 */`
+- 运算符与标点：
+  `+ - * / % & | ^ ~ << >> == != < <= > >= && || ! = ? :`
+  `+= -= *= /= %= &= |= ^= <<= >>= ++ --`
+  `( ) { } [ ] ; ,`
+
+## 2. 预处理器
+
+`cyanc` 在词法分析前运行一个按行处理的预处理器：
+
+| 指令 | 说明 |
+|---|---|
+| `#include "path"` | 以当前文件所在目录为基准包含另一个文件（最多嵌套 16 层） |
+| `#define NAME VALUE` | 定义对象式宏（VALUE 为当行剩余文本，可为空）；后续行中完整标识符会被替换，最多 8 轮展开 |
+| `#undef NAME` | 删除宏 |
+| `#error msg...` | 立即报错退出 |
+| `#pragma ...` | 忽略 |
+
+宏替换不会作用于字符串/字符字面量与注释内部。未识别的指令会报错。
+所有编译诊断均输出原始文件的 `path:line: error: ...`（包括 `#include` 展开的代码）。
+
+## 3. 类型
+
+| 类型 | 说明 |
+|---|---|
+| `int` | 64 位有符号整数（`OP_PUSH` 压入的立即数为 i32） |
+| `bool` | `int` 的别名；`true` = 1，`false` = 0 |
+| `string` | 不可变的堆字符串句柄，支持 `+`、`+=`、`==`、`!=` |
+| `strings` | 字符串数组（由 `str_split` 返回，`a[i]` 的类型是 `string`） |
+| `int name[N]` | 局部/全局整数数组，长度 `N` 为编译期常量；`arr_len(a)` 取长度，越界读写安全（读得 0，写忽略） |
+| `string name[N]` | 局部字符串数组（类型记为 `strings`，`a[i]` 为 `string`） |
+| `void` | 仅用于函数返回类型 |
+
+变量声明：
+
+```c
+int a = 1, b, c = 2;
+const int LIMIT = 10;   // const 仅作标注，不改变语义
+string s = "hi";
+strings parts = str_split(s, "");
+int arr[16];
+string names[4];
+```
+
+全局变量（及全局数组）只能以常量初始化：整数的字面量/`true`/`false`（可带 `-`），字符串字面量。
+全局数组声明如 `int table[8];`（元素初始为 0）。
+
+## 4. 表达式与运算符
+
+优先级从高到低（与 C 一致）：
+
+1. 基本表达式：字面量、标识符、`f(...)` 调用、`a[i]`、`( expr )`
+2. 一元：`-x` `!x` `~x`
+3. `* / %`
+4. `+ -`（两侧均为 `string` 时 `+` 为字符串拼接）
+5. `<< >>`（移位量取低 6 位，`>>` 为算术右移）
+6. `< <= > >=`（仅整数）
+7. `== !=`（两侧均为字符串时调用 `str_eq`）
+8. `&`，9. `^`，10. `|`
+11. `&&`，12. `||`（短路求值，结果为 0/1）
+13. `cond ? a : b`（右结合；两分支类型必须一致）
+14. 赋值与复合赋值（仅作为语句或 `for` 的步进表达式）
+
+注意：赋值不是表达式（`if (x = 1)` 不合法，需写 `x = 1;`）。
+
+## 5. 语句
+
+```c
+{ ... }                               // 块
+int x = 1;                            // 声明（支持逗号分隔多个声明符）
+if (c) s1 else s2                     // else if 即普通的嵌套 if
+while (c) s
+do s while (c);
+for (init; cond; step) s              // init: 声明或赋值/表达式；三者都可省略，cond 省略恒为真
+switch (expr) { case C: ... default: ... }   // C 为整数常量（可负）；贯穿语义；每个 switch 最多 128 个 case
+return [expr];                        // 省略返回值时为 0
+break;                                // 跳出最内层循环或 switch
+continue;                             // 跳至最内层循环的下一轮（会跳过 switch 层）
+x = expr;  x op= expr;  a[i] = expr;  a[i] op= expr;
+x++;  ++x;  x--;  --x;  a[i]++;  ++a[i];  ...
+```
+
+`switch` 细节：表达式求值一次后与各 `case` 值比较，匹配则跳转到对应 `case` 标签处顺序执行（不隐式 `break`），
+无匹配且有 `default` 则跳到 `default`，没有 `default` 则跳到 switch 结束。重复的 `case` 值或重复的 `default`
+会被编译器拒绝。
+
+## 6. 赋值与自增
+
+- 简单赋值要求两侧类型一致（`strings` 与 `string` 之间在取用 `str_split` 结果时允许自动切换）。
+- 复合赋值：`+= -= *= /= %= &= |= ^= <<= >>=`；
+  `string += string` 表示字符串拼接；其余运算只接受整数。
+- 自增/自减：`x++`、`++x`、`x--`、`--x`，可作用于变量与数组元素（`a[i]++`）；
+  它们只作为语句与 `for` 步进表达式使用，不参与一般表达式求值。
+
+## 7. 函数
+
+```c
+int add(int a, int b) { return a + b; }
+void hello() { print("hi"); }
+bool is_even(int n) { return n % 2 == 0; }
+```
+
+- 函数可先调用后定义（支持相互递归）。
+- 参数按声明顺序传入，编译期检查参数个数；没有重载与可变参数。
+- 未写 `return` 的函数返回值默认为 0。
+- 必须定义 `main`；程序的返回值是 `main` 的低 8 位。
+- 数组作为参数：把数组传给声明为 `int` 的参数（数组在值层面就是整数句柄），函数内用 `a[i]` 访问；
+  字符串数组可以传给 `strings` 或 `int` 形参。
+
+## 8. 内建函数
+
+`print(x)` 是多态的：`x` 为 `string` 打印字符串加换行，为 `int` 打印十进制整数加换行。
+`arr_len(a)` 返回数组长度。
+
+| 函数 | 返回 | 说明 |
+|---|---|---|
+| `print_int(x)` / `print_str(s)` | int | 打印整数/字符串并换行（返回 0） |
+| `puts(s)` | int | 打印字符串，不换行 |
+| `read_line()` | string | 从标准输入读一行（去掉行尾换行；EOF 返回空串） |
+| `str_len(s)` | int | 字节长度 |
+| `str_concat(a, b)` | string | 拼接（等价于 `a + b`） |
+| `str_eq(a, b)` | int | 相等返回 1 |
+| `str_cmp(a, b)` | int | 字典序比较：-1 / 0 / 1 |
+| `str_sub(s, pos, len)` | string | 子串（越界自动截断） |
+| `str_find(s, needle)` | int | 首次出现下标，未找到为 -1；空串返回 0 |
+| `str_upper(s)` / `str_lower(s)` | string | ASCII 大小写转换 |
+| `str_replace(s, from, to)` | string | 替换所有出现 |
+| `str_trim(s)` | string | 去掉首尾空白 |
+| `str_split(s, sep)` | strings | 按分隔符切分（`sep` 为空串时按字符切分） |
+| `char_at(s, i)` | int | 第 i 个字节的字符码，越界返回 -1 |
+| `chr(code)` | string | 把字符码转成 1 字节字符串 |
+| `to_int(s)` | int | 解析十进制（`strtoll` 语义，非法为 0） |
+| `to_str(i)` | string | 整数转十进制字符串 |
+| `abs(x)` | int | 绝对值 |
+| `min(a, b)` / `max(a, b)` | int | 最小/最大值 |
+| `pow_i(base, exp)` | int | 整数幂（`exp < 0` 返回 0；`exp == 0` 返回 1） |
+| `isqrt(n)` | int | 向下取整的平方根（负数返回 -1） |
+| `gcd(a, b)` | int | 最大公约数（结果非负） |
+| `time_ms()` | int | 单调时钟毫秒数 |
+| `rand()` | int | 伪随机数 0..32767 |
+| `sleep_ms(ms)` | int | 睡眠毫秒 |
+| `exit(code)` | — | 立即退出（低 8 位为状态码） |
+| `file_read(path)` | string | 读整个文件（上限 4 MiB；失败返回空串） |
+| `file_write(path, data)` | int | 写文件（成功 1，失败 0） |
+| `getenv(name)` | string | 环境变量（未设置返回空串） |
+| `arg_count()` | int | 命令行参数个数（不含程序本身） |
+| `arg_get(i)` | string | 第 i 个命令行参数（越界返回空串） |
+
+## 9. 语义细节
+
+- 整数运算回绕（补码），`div`/`mod` 除零结果为 0。
+- 数组越界：读返回 0，写被忽略；`arr_len` 对空/非法句柄返回 0。
+- 栈式求值：函数调用参数按从左到右压栈；最多 256 个局部槽位（含编译器临时槽）。
+- 递归深度上限由执行后端限制（解释器默认 2000 层，会报错退出）。
+- 局部变量在同一函数内共享作用域（块不引入新的作用域；重复声明沿用第一个槽位）。
+
+## 10. 编译器限制
+
+| 项目 | 上限 |
+|---|---|
+| 常量池 | 4096 个字符串 |
+| 局部槽位 | 250 个（含隐藏临时槽） |
+| 嵌套循环/switch | 32 层 |
+| 每个 switch 的 case 数 | 128 |
+| 嵌套循环的 break/continue 目标 | 每层 64 |
+| 全局初始化项 | 512 |
+| 源码单行长度 | 8191 字节 |
+| 宏数量 | 256 |
+| `#include` 嵌套 | 16 层 |
+
+## 11. 诊断示例
+
+```
+$ cyanc examples/hello.cy -o hello.cyb
+（成功时无输出，返回 0）
+
+$ cyanc tests/errors/type_mismatch.cy -o /tmp/x.cyb
+cyanc: tests/errors/type_mismatch.cy:1: error: type mismatch in initializer of 'a': int vs string
+```

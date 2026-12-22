@@ -1,0 +1,66 @@
+/* Cyan runtime library — shared by the interpreter (cyanvm), the JIT
+ * backends and AOT-compiled programs. */
+#ifndef CYANRT_H
+#define CYANRT_H
+
+#include "cyan_libc.h"
+
+/* Native function indices (see docs/bytecode.md §4). The arity of every
+ * native is listed in cyanrt_argc[] (src/cyanrt.c) and is part of the ABI. */
+enum {
+    NAT_PRINT = 0,        /* internal, not callable directly */
+    NAT_PRINT_INT = 1,    /* print_int(i)             -> 0 */
+    NAT_PRINT_STR = 2,    /* print_str(s)             -> 0 */
+    NAT_PUTS = 3,         /* puts(s)                  -> 0   (no trailing newline) */
+    NAT_READ_LINE = 4,    /* read_line()              -> str */
+    NAT_STR_LEN = 5,      /* str_len(s)               -> int */
+    NAT_STR_CONCAT = 6,   /* str_concat(a, b)         -> str */
+    NAT_STR_EQ = 7,       /* str_eq(a, b)             -> int */
+    NAT_STR_CMP = 8,      /* str_cmp(a, b)            -> -1/0/1 */
+    NAT_STR_SUB = 9,      /* str_sub(s, pos, len)     -> str */
+    NAT_STR_FIND = 10,    /* str_find(s, needle)      -> int (index or -1) */
+    NAT_STR_UPPER = 11,   /* str_upper(s)             -> str */
+    NAT_STR_LOWER = 12,   /* str_lower(s)             -> str */
+    NAT_STR_REPLACE = 13, /* str_replace(s, from, to) -> str */
+    NAT_STR_TRIM = 14,    /* str_trim(s)              -> str */
+    NAT_STR_SPLIT = 15,   /* str_split(s, sep)        -> strings */
+    NAT_CHAR_AT = 16,     /* char_at(s, i)            -> int (-1 if out of range) */
+    NAT_CHR = 17,         /* chr(code)                -> str (1 byte) */
+    NAT_TO_INT = 18,      /* to_int(s)                -> int */
+    NAT_TO_STR = 19,      /* to_str(i)                -> str */
+    NAT_ABS = 20,         /* abs(i)                   -> int */
+    NAT_MIN = 21,         /* min(a, b)                -> int */
+    NAT_MAX = 22,         /* max(a, b)                -> int */
+    NAT_POW_I = 23,       /* pow_i(base, exp)         -> int (integer power, exp >= 0) */
+    NAT_ISQRT = 24,       /* isqrt(n)                 -> int (floor(sqrt(n))) */
+    NAT_GCD = 25,         /* gcd(a, b)                -> int */
+    NAT_TIME_MS = 26,     /* time_ms()                -> int (monotonic ms) */
+    NAT_RAND = 27,        /* rand()                   -> int (0..32767) */
+    NAT_SLEEP_MS = 28,    /* sleep_ms(ms)             -> 0 */
+    NAT_EXIT = 29,        /* exit(code)               -> noreturn */
+    NAT_FILE_READ = 30,   /* file_read(path)          -> str ("" on error) */
+    NAT_FILE_WRITE = 31,  /* file_write(path, data)   -> int (1 ok / 0 fail) */
+    NAT_GETENV = 32,      /* getenv(name)             -> str ("" if unset) */
+    NAT_ARG_COUNT = 33,   /* arg_count()              -> int */
+    NAT_ARG_GET = 34,     /* arg_get(i)               -> str */
+    NAT_COUNT = 35
+};
+
+/* Arity of each native, indexed by NAT_*. */
+extern const unsigned char cyanrt_argc[NAT_COUNT];
+
+/* Heap helpers used by AOT-generated C code and the VM/JIT. */
+int64_t *rt_newarr(int64_t n);
+int64_t rt_arr_get(const int64_t *a, int64_t i);
+void rt_arr_set(int64_t *a, int64_t i, int64_t v);
+int64_t rt_arr_len(const int64_t *a);
+char *rt_str_concat(const char *a, const char *b);
+int64_t rt_str_eq(const char *a, const char *b);
+
+/* Unified native dispatcher (argv[0] = "cyan") */
+int64_t cyanrt_native(int idx, const int64_t *args, int argc);
+
+/* Must be called once at program start with the program argv. */
+void cyanrt_init(int argc, char **argv);
+
+#endif
