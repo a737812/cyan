@@ -3,8 +3,14 @@ name: CI
 on:
   push:
     branches: [ main ]
+    tags: [ 'v*' ]
   pull_request:
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Publish a GitHub Release for this tag (e.g. v1.0.0)'
+        required: false
+        default: '' 
 
 permissions:
   contents: read
@@ -61,11 +67,13 @@ jobs:
 
   release:
     name: Release binaries
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
     needs: [build-test, arm64-cross]
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    env:
+      RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || github.ref_name }}
     steps:
       - uses: actions/checkout@v4
 
@@ -82,7 +90,7 @@ jobs:
 
       - name: Package
         run: |
-          TAG="${GITHUB_REF_NAME}"
+          TAG="${RELEASE_TAG}"
           for a in x64 arm64; do
             dir="dist/cyan-${TAG}-linux-$a"
             mkdir -p "$dir"
@@ -97,7 +105,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          TAG="${GITHUB_REF_NAME}"
+          TAG="${RELEASE_TAG}"
           NOTES="Cyan ${TAG} — C-subset language with bytecode VM, x86_64/AArch64 JIT and AOT compiler. Binaries for Linux x86_64 and aarch64 are attached (cyanc, cyanvm, cyanaot, cyanas)."
           if ! gh release view "$TAG" >/dev/null 2>&1; then
             gh release create "$TAG" --title "Cyan ${TAG}" --notes "${NOTES}"
