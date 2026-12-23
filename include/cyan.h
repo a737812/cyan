@@ -5,7 +5,7 @@
 
 #include <stdint.h>
 
-#define CYAN_VERSION "1.3.0"
+#define CYAN_VERSION "1.4.0"
 
 /* Maximum nesting depth accepted by the compiler for a single expression
  * (parentheses, ternary branches, unary operators). Keeps cyanc's recursive
@@ -19,7 +19,7 @@
 #define CYAN_STACK_CAP 65536
 
 #define CYB_MAGIC "CYAN"
-#define CYB_VERSION 1
+#define CYB_VERSION 2
 
 enum {
     OP_NOP    = 0x00,
@@ -69,6 +69,10 @@ typedef struct {
     uint16_t nparams;
     uint32_t code_len;
     uint8_t *code;
+    /* optional source line table (CYB v2): pc -> source line, pc ascending */
+    uint32_t nlines;
+    uint32_t *line_pc;
+    uint32_t *line_ln;
 } CybFunc;
 
 typedef struct {

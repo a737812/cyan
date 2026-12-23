@@ -440,6 +440,7 @@ typedef struct { char name[64]; int type; int idx; int is_const; } Global;
 typedef struct {
     char name[64]; int nparams; int nlocals; int defined; int rettype;
     uint8_t *code; uint32_t len, cap;
+    uint32_t *line_pc, *line_ln; int nlines, caplines;   /* CYB v2 source line table */
 } Func;
 
 static Func *funcs; static int nfunc;
@@ -554,6 +555,13 @@ static const Builtin builtins[] = {
     { "eof",        NAT_EOF,        0, TY_INT,  {0} },
     { "file_exists",NAT_FILE_EXISTS,1, TY_INT,  {TY_STR} },
     { "gc",         NAT_GC,         0, TY_INT,  {0} },
+    { "arr_sort",   NAT_ARR_SORT,   1, TY_INT,  {TY_INT} },
+    { "str_sort",   NAT_STR_SORT,   1, TY_INT,  {TY_SARR} },
+    { "list_dir",   NAT_DIR_LIST,   1, TY_SARR, {TY_STR} },
+    { "make_dir",   NAT_MAKE_DIR,   1, TY_INT,  {TY_STR} },
+    { "remove_file",NAT_REMOVE_FILE,1, TY_INT,  {TY_STR} },
+    { "remove_dir", NAT_REMOVE_DIR, 1, TY_INT,  {TY_STR} },
+    { "cwd",        NAT_CWD,        0, TY_STR,  {0} },
     { NULL, 0, 0, 0, {0} }
 };
 
@@ -807,7 +815,15 @@ static int parse_rel(int *t) {
         char op0 = cur()->text[0], op1 = cur()->text[1]; next();
         int rt;
         if (parse_shift(&rt) < 0) return -1;
-        if (*t == TY_STR || rt == TY_STR) die(cur()->line, "cannot compare strings with < >");
+        if (*t == TY_STR || rt == TY_STR) {
+            if (*t != TY_STR || rt != TY_STR) die(cur()->line, "cannot compare int and string");
+            /* str_cmp(a,b) yields -1/0/1; compare with 0 */
+            emit1(OP_CALLN); emit32(NAT_STR_CMP);
+            emit1(OP_PUSH); emit32(0);
+            emit1(op0 == '<' ? (op1 == '=' ? OP_LE : OP_LT) : (op1 == '=' ? OP_GE : OP_GT));
+            *t = TY_INT;
+            continue;
+        }
         emit1(op0 == '<' ? (op1 == '=' ? OP_LE : OP_LT) : (op1 == '=' ? OP_GE : OP_GT));
         *t = TY_INT;
     }
@@ -1192,8 +1208,26 @@ static int try_parse_assign(void) {
     return 0;
 }
 
+/* Record the source line of the instruction about to be emitted (only when it
+ * differs from the previous entry) so runtime traps can report a line number. */
+static void mark_line(int line) {
+    Func *f = g_out;
+    if (!f) return;
+    if (f->nlines > 0 && f->line_ln[f->nlines - 1] == (uint32_t)line) return;
+    if (f->nlines == f->caplines) {
+        int nc = f->caplines ? f->caplines * 2 : 64;
+        f->line_pc = (uint32_t *)realloc(f->line_pc, (size_t)nc * 4);
+        f->line_ln = (uint32_t *)realloc(f->line_ln, (size_t)nc * 4);
+        f->caplines = nc;
+    }
+    f->line_pc[f->nlines] = f->len;
+    f->line_ln[f->nlines] = (uint32_t)line;
+    f->nlines++;
+}
+
 static void parse_stmt(void) {
     int line = cur()->line;
+    mark_line(line);
     if (is_p("{")) { parse_block(); return; }
     if (is_kw("int") || is_kw("string") || is_kw("bool") || is_kw("strings") || is_kw("const")) { parse_decl(); return; }
     if (is_kw("if")) {
@@ -1490,6 +1524,7 @@ static void parse_function(int rettype) {
     funcs[fi].rettype = rettype;
     g_out = &funcs[fi];
     funcs[fi].len = 0;
+    funcs[fi].nlines = 0;
     if (!is_p("{")) die(cur()->line, "expected '{' for function body");
     parse_block();
     /* implicit return 0 */
@@ -1668,6 +1703,11 @@ int main(int argc, char **argv) {
         write_u16(o, (uint16_t)funcs[i].nparams);
         write_u32(o, funcs[i].len);
         fwrite(funcs[i].code, 1, funcs[i].len, o);
+        write_u32(o, (uint32_t)funcs[i].nlines);
+        for (int k = 0; k < funcs[i].nlines; k++) {
+            write_u32(o, funcs[i].line_pc[k]);
+            write_u32(o, funcs[i].line_ln[k]);
+        }
     }
     fclose(o);
     return 0;

@@ -69,7 +69,7 @@ string names[4];
 3. `* / %`
 4. `+ -`（两侧均为 `string` 时 `+` 为字符串拼接）
 5. `<< >>`（移位量取低 6 位，`>>` 为算术右移）
-6. `< <= > >=`（仅整数）
+6. `< <= > >=`（整数按数值；两侧均为 `string` 时按字节字典序，等价于 `str_cmp(a,b)` 与 0 比较）
 7. `== !=`（两侧均为字符串时调用 `str_eq`）
 8. `&`，9. `^`，10. `|`
 11. `&&`，12. `||`（短路求值，结果为 0/1）
@@ -170,11 +170,20 @@ int total(string names[], int n) { /* string a[] 形参是 strings 数组 */ }
 | `arg_count()` | int | 命令行参数个数（不含程序本身） |
 | `arg_get(i)` | string | 第 i 个命令行参数（越界返回空串） |
 | `gc()` | int | 立即触发一次垃圾回收，返回本次释放的对象数（字符串/数组自动回收，通常无需手动调用） |
+| `arr_sort(a)` | int | 原地升序排序整数数组（Shell 排序），返回 0 |
+| `str_sort(a)` | int | 原地按字节字典序排序 `strings` 字符串数组，返回 0 |
+| `list_dir(path)` | strings | 列出目录条目名（不含 `.` 与 `..`）；打开失败返回空数组 |
+| `make_dir(path)` | int | 创建目录（权限 0755），成功 1 失败 0 |
+| `remove_file(path)` | int | 删除文件（`unlink`），成功 1 失败 0 |
+| `remove_dir(path)` | int | 删除空目录（`rmdir`），成功 1 失败 0 |
+| `cwd()` | string | 当前工作目录；失败返回空串 |
 
 ## 9. 语义细节
 
 - 整数运算回绕（补码）。`INT64_MIN / -1` 回绕为 `INT64_MIN`，`INT64_MIN % -1` 为 0（三后端一致）。
-- **运行时错误（trap）**：三个后端行为一致——把 `cyan: runtime error: <原因> (in <函数名>, pc <字节码偏移>)` 打印到 stderr 并以退出码 **70** 终止（pc 为当前指令在函数字节码中的偏移；JIT 只给函数名）：
+- **运行时错误（trap）**：三个后端行为一致——把
+  `cyan: runtime error: <原因> (in <函数名>, line <源码行>, pc <字节码偏移>)` 打印到 stderr 并以退出码 **70** 终止
+  （行号来自 CYB v2 函数级行号表 `pc -> line`；解释器、AOT 与 JIT 的 trap/慢路径点都会给出函数名、行号与 pc）：
   - 除以零 / 取模零：`division by zero` / `modulo by zero`
   - 数组越界（读或写，含负下标）：`array index out of bounds`
   - 递归过深：`stack overflow (recursion too deep)`

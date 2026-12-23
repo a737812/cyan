@@ -99,8 +99,12 @@ static int64_t vm_call(uint32_t fidx, const int64_t *args) {
     if (g_depth >= VM_MAX_DEPTH) cyanrt_trap("stack overflow (recursion too deep)");
     g_depth++;
     CybFunc *fn = &g_prog.funcs[fidx];
+    const char *sv_fn = cyanrt_trap_func; long sv_pc = cyanrt_trap_pc;
+    const uint32_t *sv_lp = cyanrt_trap_lpcs, *sv_ln = cyanrt_trap_llns; uint32_t sv_nl = cyanrt_trap_nlines;
     cyanrt_trap_func = fn->name;
     cyanrt_trap_pc = -1;
+    cyanrt_trap_line = -1;
+    cyanrt_trap_lpcs = fn->line_pc; cyanrt_trap_llns = fn->line_ln; cyanrt_trap_nlines = fn->nlines;
     VmFrame *fr = vm_frame();
     int64_t *locals = fr->locals;
     int64_t *st = fr->st;
@@ -260,11 +264,15 @@ static int64_t vm_call(uint32_t fidx, const int64_t *args) {
             cyanrt_gc_poll();
             break;
         }
-        case OP_RET:
+        case OP_RET: {
+            int64_t rv = sp > 0 ? st[--sp] : 0;
             fr->st = st; fr->cap = stcap;
             VM_GC_POP(); VM_GC_POP();
             g_depth--;
-            return sp > 0 ? st[--sp] : 0;
+            cyanrt_trap_func = sv_fn; cyanrt_trap_pc = sv_pc;
+            cyanrt_trap_lpcs = sv_lp; cyanrt_trap_llns = sv_ln; cyanrt_trap_nlines = sv_nl;
+            return rv;
+        }
         case OP_NEWARR: {
             if (sp < 1) goto bad;
             cyanrt_trap_pc = (long)pc - 1;
@@ -300,6 +308,8 @@ static int64_t vm_call(uint32_t fidx, const int64_t *args) {
             fr->st = st; fr->cap = stcap;
             VM_GC_POP(); VM_GC_POP();
             g_depth--;
+            cyanrt_trap_func = sv_fn; cyanrt_trap_pc = sv_pc;
+            cyanrt_trap_lpcs = sv_lp; cyanrt_trap_llns = sv_ln; cyanrt_trap_nlines = sv_nl;
             return 0;
         default:
             fprintf(stderr, "cyanvm: illegal opcode 0x%02x at pc=%u in %s\n", op, pc - 1, fn->name);
@@ -309,6 +319,8 @@ static int64_t vm_call(uint32_t fidx, const int64_t *args) {
     fr->st = st; fr->cap = stcap;
     VM_GC_POP(); VM_GC_POP();
     g_depth--;
+    cyanrt_trap_func = sv_fn; cyanrt_trap_pc = sv_pc;
+    cyanrt_trap_lpcs = sv_lp; cyanrt_trap_llns = sv_ln; cyanrt_trap_nlines = sv_nl;
     return 0;
 bad:
     fprintf(stderr, "cyanvm: invalid bytecode in function %s (pc=%u)\n", fn->name, pc);

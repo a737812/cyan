@@ -1,5 +1,30 @@
 # Changelog
 
+## v1.4.0
+
+命令行工具档补全：源码行号诊断、字符串比较运算符、排序与目录/时间类内建。
+
+### 诊断
+- **CYB v2 行号表**：每个函数新增 `pc -> 源码行` 表（`cyanc` 在每个语句起始记录，`cyanas` 写空表），
+  字节码格式版本升为 2（v1 文件会被 `unsupported version 1` 拒绝）。
+- **trap 位置带行号**：`cyan: runtime error: division by zero (in f, line 4, pc 16)`。
+  解释器在安全点前写入 `pc` 并用当前函数行号表查出源码行；AOT 在生成代码的内联 trap 分支/原生调用点
+  直接写入 函数名+pc+行号；JIT 在慢路径（除零、越界、负数组长度）与原生调用点记录函数名+pc+行号。
+  所有这些写入只出现在冷路径/极少分支上，热路径零额外开销（AOT `fib(32)` 保持在毫秒级，
+  AOT 数组访问还因内联边界检查快路径而更快）。
+
+### 语言
+- **字符串关系运算符**：`< <= > >=` 支持 `string`（按字节字典序，等价于 `str_cmp(a, b)` 与 0 比较），
+  与整数比较混用仍是编译期错误。
+
+### 标准内建（NAT 42–48，`NAT_COUNT` 增至 49）
+- `arr_sort(a)`（整数数组原地升序，Shell 排序）、`str_sort(a)`（字符串数组按内容排序）
+- `list_dir(path)`（返回条目名 `strings`，不含 `.`/`..`）、`make_dir(path)`、`remove_file(path)`、
+  `remove_dir(path)`、`cwd()`
+
+### 测试
+- 新增 `tests/cases/str_cmp_ops.cy` 与 `tests/cases/stdlib_ops.cy`（排序 / 目录操作 / cwd），共 52 项测试通过。
+
 ## v1.3.0
 
 正确性修复（静默算错类 P0）+ 诊断增强 + 小内建补充：

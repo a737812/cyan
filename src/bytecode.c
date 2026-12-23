@@ -79,6 +79,20 @@ int cyb_load(const char *path, CybProgram *p) {
         fn->code = (uint8_t *)malloc(fn->code_len ? fn->code_len : 1);
         memcpy(fn->code, r.p + r.off, fn->code_len);
         r.off += fn->code_len;
+        uint8_t lb[4];
+        if (rd_bytes(&r, lb, 4) < 0) { fprintf(stderr, "abc: truncated line table in %s\n", fn->name); free(buf); return -1; }
+        fn->nlines = rd32(lb);
+        if (fn->nlines > fn->code_len + 1) { fprintf(stderr, "abc: bad line table in %s\n", fn->name); free(buf); return -1; }
+        if (fn->nlines) {
+            fn->line_pc = (uint32_t *)malloc((size_t)fn->nlines * 4);
+            fn->line_ln = (uint32_t *)malloc((size_t)fn->nlines * 4);
+            if (!fn->line_pc || !fn->line_ln) { fprintf(stderr, "abc: out of memory\n"); free(buf); return -1; }
+            for (uint32_t k = 0; k < fn->nlines; k++) {
+                uint8_t e[8];
+                if (rd_bytes(&r, e, 8) < 0) { fprintf(stderr, "abc: truncated line table in %s\n", fn->name); free(buf); return -1; }
+                fn->line_pc[k] = rd32(e); fn->line_ln[k] = rd32(e + 4);
+            }
+        }
     }
     free(buf);
     if (p->entry >= p->nfunc) {
@@ -91,7 +105,7 @@ int cyb_load(const char *path, CybProgram *p) {
 void cyb_free(CybProgram *p) {
     for (uint32_t i = 0; i < p->nconst; i++) free(p->consts[i]);
     free(p->consts);
-    for (uint32_t i = 0; i < p->nfunc; i++) { free(p->funcs[i].name); free(p->funcs[i].code); }
+    for (uint32_t i = 0; i < p->nfunc; i++) { free(p->funcs[i].name); free(p->funcs[i].code); free(p->funcs[i].line_pc); free(p->funcs[i].line_ln); }
     free(p->funcs);
     memset(p, 0, sizeof(*p));
 }

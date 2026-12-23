@@ -70,6 +70,13 @@ const unsigned char cyanrt_argc[NAT_COUNT] = {
     /* 39 GC           */ 0,
     /* 40 SRAND        */ 1,
     /* 41 TIME         */ 0,
+    /* 42 ARR_SORT     */ 1,
+    /* 43 STR_SORT     */ 1,
+    /* 44 DIR_LIST     */ 1,
+    /* 45 MAKE_DIR     */ 1,
+    /* 46 REMOVE_FILE  */ 1,
+    /* 47 CWD          */ 0,
+    /* 48 REMOVE_DIR   */ 1,
 };
 
 void cyanrt_init(int argc, char **argv) {
@@ -94,9 +101,26 @@ static void *xmalloc(rt_size_t n) {
 
 const char *cyanrt_trap_func = 0;
 long cyanrt_trap_pc = -1;
+long cyanrt_trap_line = -1;
+const uint32_t *cyanrt_trap_lpcs = 0;
+const uint32_t *cyanrt_trap_llns = 0;
+uint32_t cyanrt_trap_nlines = 0;
+static long cyanrt_trap_line_lookup(long pc) {
+    if (!cyanrt_trap_lpcs || !cyanrt_trap_nlines || pc < 0) return -1;
+    long lo = 0, hi = (long)cyanrt_trap_nlines - 1, best = -1;
+    while (lo <= hi) {
+        long m = (lo + hi) / 2;
+        if ((long)cyanrt_trap_lpcs[m] <= pc) { best = m; lo = m + 1; }
+        else hi = m - 1;
+    }
+    return best >= 0 ? (long)cyanrt_trap_llns[best] : -1;
+}
 void cyanrt_trap(const char *msg) {
     fflush(stdout);
-    if (cyanrt_trap_func && cyanrt_trap_pc >= 0)
+    long ln = cyanrt_trap_line >= 0 ? cyanrt_trap_line : cyanrt_trap_line_lookup(cyanrt_trap_pc);
+    if (cyanrt_trap_func && cyanrt_trap_pc >= 0 && ln > 0)
+        fprintf(stderr, "cyan: runtime error: %s (in %s, line %ld, pc %ld)\n", msg, cyanrt_trap_func, ln, cyanrt_trap_pc);
+    else if (cyanrt_trap_func && cyanrt_trap_pc >= 0)
         fprintf(stderr, "cyan: runtime error: %s (in %s, pc %ld)\n", msg, cyanrt_trap_func, cyanrt_trap_pc);
     else if (cyanrt_trap_func)
         fprintf(stderr, "cyan: runtime error: %s (in %s)\n", msg, cyanrt_trap_func);
@@ -553,6 +577,52 @@ static int64_t rt_gcd(int64_t a, int64_t b) {
 }
 
 /* ---------------- native dispatcher ---------------- */
+static void rt_sort_i64(int64_t *a, int64_t n) {
+    for (int64_t gap = n / 2; gap > 0; gap /= 2)
+        for (int64_t i = gap; i < n; i++) {
+            int64_t v = a[i], j = i;
+            while (j >= gap && a[j - gap] > v) { a[j] = a[j - gap]; j -= gap; }
+            a[j] = v;
+        }
+}
+static void rt_sort_str(int64_t *a, int64_t n) {
+    for (int64_t gap = n / 2; gap > 0; gap /= 2)
+        for (int64_t i = gap; i < n; i++) {
+            int64_t v = a[i], j = i;
+            while (j >= gap && strcmp(sdata(a[j - gap]), sdata(v)) > 0) { a[j] = a[j - gap]; j -= gap; }
+            a[j] = v;
+        }
+}
+static int64_t rt_dir_list(int64_t ph) {
+    const char *path = sdata(ph);
+    int64_t *vec = 0;
+    int64_t n = 0, cap = 0;
+    void *d = opendir((path && *path) ? path : ".");
+    if (d) {
+        struct rt_dirent *e;
+        while ((e = readdir(d))) {
+            const char *nm = e->d_name;
+            if (strcmp(nm, ".") == 0 || strcmp(nm, "..") == 0) continue;
+            if (n == cap) {
+                cap = cap ? cap * 2 : 32;
+                vec = (int64_t *)realloc(vec, (rt_size_t)cap * sizeof(int64_t));
+                if (!vec) cyanrt_trap("out of memory");
+            }
+            vec[n++] = str_from_buf(nm, strlen(nm));
+        }
+        closedir(d);
+    }
+    int64_t *arr = rt_newarr(n);
+    for (int64_t i = 0; i < n; i++) arr[i] = vec[i];
+    free(vec);
+    return (int64_t)(intptr_t)arr;
+}
+static int64_t rt_cwd(void) {
+    char buf[4096];
+    if (!getcwd(buf, sizeof(buf))) return str_from_buf("", 0);
+    return str_from_buf(buf, strlen(buf));
+}
+
 int64_t cyanrt_native(int idx, const int64_t *a, int argc) {
     (void)argc;
     switch (idx) {
@@ -615,6 +685,26 @@ int64_t cyanrt_native(int idx, const int64_t *a, int argc) {
         clock_gettime(RT_CLOCK_REALTIME, &ts);
         return (int64_t)ts.tv_sec;
     }
+    case NAT_ARR_SORT: {
+        int64_t *arr = (int64_t *)(intptr_t)a[0];
+        if (arr) rt_sort_i64(arr, arr[-1]);
+        return 0;
+    }
+    case NAT_STR_SORT: {
+        int64_t *arr = (int64_t *)(intptr_t)a[0];
+        if (arr) rt_sort_str(arr, arr[-1]);
+        return 0;
+    }
+    case NAT_DIR_LIST:
+        return rt_dir_list(a[0]);
+    case NAT_MAKE_DIR:
+        return mkdir(sdata(a[0]), 493u) == 0 ? 1 : 0;
+    case NAT_REMOVE_FILE:
+        return unlink(sdata(a[0])) == 0 ? 1 : 0;
+    case NAT_CWD:
+        return rt_cwd();
+    case NAT_REMOVE_DIR:
+        return rmdir(sdata(a[0])) == 0 ? 1 : 0;
     case NAT_SLEEP_MS:
         if (a[0] > 0) usleep((unsigned int)(a[0] * 1000));
         return 0;

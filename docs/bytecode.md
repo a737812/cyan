@@ -1,4 +1,4 @@
-# Cyan 字节码规范（CYB v1）
+# Cyan 字节码规范（CYB v2）
 
 Cyan 程序以 `.cyb` 文件分发，由 `cyanvm`（解释器 / JIT）执行，或由 `cyanaot` 翻译为原生可执行文件。
 本文档描述文件格式、指令集与运行时 ABI —— 它们共同构成 `1.0` 版的稳定接口。
@@ -21,7 +21,7 @@ Cyan 程序以 `.cyb` 文件分发，由 `cyanvm`（解释器 / JIT）执行，�
 ```
 偏移  大小  内容
 0     4     魔数 "CYAN"
-4     2     版本 = 1
+4     2     版本 = 2
 6     2     标志 = 0
 8     4     常量池数 nconst
 12    4     函数数 nfunc
@@ -32,10 +32,12 @@ Cyan 程序以 `.cyb` 文件分发，由 `cyanvm`（解释器 / JIT）执行，�
                [u32 name_len][name]
                [u16 nlocals][u16 nparams]
                [u32 code_len][code...]
+               [u32 nlines][u32 pc][u32 line] × nlines   （v2 行号表：pc 升序）
 ```
 
-加载器（`bytecode.c`）的校验：文件 ≥ 24 字节、魔数为 `CYAN`、版本为 1、`nconst/nfunc ≤ 100000`、
-`nglob ≤ 1000000`、`code_len ≤ 16 MiB`、entry 在范围内；任何越界都返回错误而不是崩溃。
+加载器（`bytecode.c`）的校验：文件 ≥ 24 字节、魔数为 `CYAN`、版本为 2、`nconst/nfunc ≤ 100000`、
+`nglob ≤ 1000000`、`code_len ≤ 16 MiB`、`nlines ≤ code_len + 1`、entry 在范围内；任何越界都返回错误而不是崩溃。
+`cyanas` 生成的字节码行号表为空（`nlines = 0`）。运行时 trap 用行号表把当前 `pc` 映射为源码行号。
 
 ## 3. 指令集
 
@@ -154,8 +156,15 @@ Cyan 程序以 `.cyb` 文件分发，由 `cyanvm`（解释器 / JIT）执行，�
 | 39 | `gc` | 0 | int（立即回收，返回释放对象数） |
 | 40 | `srand` | 1 | int（为 `rand` 播种，返回 0） |
 | 41 | `time` | 0 | int（Unix 时间戳，秒） |
+| 42 | `arr_sort` | 1 | int（原地升序排序整数数组） |
+| 43 | `str_sort` | 1 | int（原地按字典序排序字符串数组） |
+| 44 | `list_dir` | 1 | strings（目录条目名，不含 `.` `..`） |
+| 45 | `make_dir` | 1 | int（创建目录，成功 1） |
+| 46 | `remove_file` | 1 | int（删除文件，成功 1） |
+| 47 | `cwd` | 0 | string（当前工作目录） |
+| 48 | `remove_dir` | 1 | int（删除空目录，成功 1） |
 
-参数个数由 `cyanrt_argc[42]` 给出，解释器、JIT 与 AOT 读取同一张表。
+参数个数由 `cyanrt_argc[49]` 给出，解释器、JIT 与 AOT 读取同一张表。
 调用约定：参数在栈上按从左到右排列（最左参数在栈较低处），返回值由运行时压栈。
 
 ## 5. 函数调用约定
@@ -175,6 +184,7 @@ Cyan 程序以 `.cyb` 文件分发，由 `cyanvm`（解释器 / JIT）执行，�
 
 ## 6. 版本与兼容性
 
-- 魔数 `CYAN` + 版本 1 的文件由 1.0 系列所有工具（`cyanc` / `cyanas` / `cyanvm` / `cyanaot`）互认。
+- 魔数 `CYAN` + 版本 2 的文件由 1.3 及之后所有工具（`cyanc` / `cyanas` / `cyanvm` / `cyanaot`）互认；
+  v1 文件（无行号表）会被以 `unsupported version 1` 拒绝。
 - 新增指令或改变原生函数编号需要提升版本号。
 - 前身 AetherRT 的 `AEBC` 字节码与本规范不兼容（加载器会明确拒绝）。

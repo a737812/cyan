@@ -215,6 +215,8 @@ int main(int argc, char **argv) {
         fwrite(&np, 2, 1, o);
         fwrite(&cl, 4, 1, o);
         fwrite(funcs[i].code, 1, cl, o);
+        uint32_t nln = 0;                       /* no source line table from the assembler */
+        fwrite(&nln, 4, 1, o);
     }
     fclose(o);
     return 0;

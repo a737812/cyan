@@ -208,6 +208,32 @@ static void add_fix(Fixups *fx, size_t pos, int native, uint32_t tpc) {
     fx->f[fx->n].pos = pos; fx->f[fx->n].native = native; fx->f[fx->n].tpc = tpc; fx->n++;
 }
 
+static uint32_t arm_line_of(const CybFunc *fn, uint32_t pc) {
+    uint32_t ln = 0;
+    if (fn->nlines) {
+        uint32_t lo = 0, hi = fn->nlines;
+        while (lo < hi) {
+            uint32_t m = (lo + hi) / 2;
+            if (fn->line_pc[m] <= pc) lo = m + 1; else hi = m;
+        }
+        if (lo > 0) ln = fn->line_ln[lo - 1];
+    }
+    return ln;
+}
+/* Record trap location in the runtime globals.  Clobbers x2, x3 only.
+ * Emitted on rare trap paths / native calls, not on hot arithmetic paths. */
+static void arm_trap_loc(Buf *b, const CybFunc *fn, uint32_t pc) {
+    mov_imm64(b, 2, (uint64_t)(uintptr_t)&cyanrt_trap_func);
+    mov_imm64(b, 3, (uint64_t)(uintptr_t)fn->name);
+    str_imm(b, 3, 2, 0);
+    mov_imm64(b, 2, (uint64_t)(uintptr_t)&cyanrt_trap_pc);
+    mov_imm64(b, 3, (uint64_t)pc);
+    str_imm(b, 3, 2, 0);
+    mov_imm64(b, 2, (uint64_t)(uintptr_t)&cyanrt_trap_line);
+    mov_imm64(b, 3, (uint64_t)arm_line_of(fn, pc));
+    str_imm(b, 3, 2, 0);
+}
+
 static JitFn compile_func(uint32_t fidx) {
     CybFunc *fn = &g_p->funcs[fidx];
     const uint8_t *c = fn->code;
@@ -332,16 +358,13 @@ static JitFn compile_func(uint32_t fidx) {
     mov_reg(&b, 19, 0);
     add_imm(&b, 22, 31, 48);                  /* locals base */
     add_imm(&b, 21, 22, (uint32_t)(nl * 8));  /* value stack base */
-    /* record the current function name for trap messages */
-    mov_imm64(&b, 2, (uint64_t)(uintptr_t)&cyanrt_trap_func);
-    mov_imm64(&b, 3, (uint64_t)(uintptr_t)fn->name);
-    str_imm(&b, 3, 2, 0);
     /* depth guard */
     ldr_imm(&b, 2, 19, 32);                   /* x2 = ctx->depth */
     mov_imm64(&b, 3, JVM_MAX_DEPTH);
     cmp_reg(&b, 2, 3);                        /* flags = depth - MAX */
     bcond_rel(&b, 0xBu);                      /* b.lt ok */
     size_t okb = b.n - 4;
+    arm_trap_loc(&b, fn, 0);                  /* only on overflow */
     mov_imm64(&b, 0, (uint64_t)(uintptr_t)"stack overflow (recursion too deep)");
     call_helper(&b, (void *)cyanrt_trap);
     patch_cond_here(&b, okb);
@@ -428,6 +451,7 @@ static JitFn compile_func(uint32_t fidx) {
             else if (op == OP_SHL) alu_reg(&b, 0x9AC02000u, 0, 0, 1);
             else if (op == OP_SHR) alu_reg(&b, 0x9AC02800u, 0, 0, 1);
             else {
+                arm_trap_loc(&b, fn, pc);
                 mov_imm64(&b, 2, op == OP_MOD ? 1 : 0);
                 call_helper(&b, (void *)jit_divmod);
                 sub_imm(&b, 16, 20, 1);   /* x16 is caller-saved: recompute slot */
@@ -505,6 +529,7 @@ static JitFn compile_func(uint32_t fidx) {
         case OP_CALLN: {
             uint32_t ni = rd_u32(c + pc + 1);
             uint32_t ac = cyanrt_argc[ni];
+            arm_trap_loc(&b, fn, pc);
             mov_imm64(&b, 0, ni);
             sub_imm(&b, 16, 20, ac);
             add_reg(&b, 1, 21, 16, 3);
@@ -533,12 +558,14 @@ static JitFn compile_func(uint32_t fidx) {
             add_fix(&fx, b.n - 4, 1, 0);
             break;
         case OP_NEWARR:
+            arm_trap_loc(&b, fn, pc);
             load_st_top(&b, 0, 1);
             call_helper(&b, (void *)rt_newarr);
             store_st_top(&b, 0, 1);
             call_helper(&b, (void *)cyanrt_gc_poll);
             break;
         case OP_ALOAD:
+            arm_trap_loc(&b, fn, pc);
             load_st_top(&b, 0, 2);
             load_st_top(&b, 1, 1);
             call_helper(&b, (void *)rt_arr_get);
@@ -546,6 +573,7 @@ static JitFn compile_func(uint32_t fidx) {
             store_st_top(&b, 0, 1);
             break;
         case OP_ASTORE:
+            arm_trap_loc(&b, fn, pc);
             load_st_top(&b, 0, 3);
             load_st_top(&b, 1, 2);
             load_st_top(&b, 2, 1);
@@ -621,7 +649,7 @@ static int64_t jit_call_slow(JitCtx *ctx, uint32_t fidx, const int64_t *args) {
         if (!f) {
             if (g_interp) {
                 int64_t ir = g_interp(fidx, args);
-                cyanrt_trap_func = 0; cyanrt_trap_pc = -1;
+                cyanrt_trap_func = 0; cyanrt_trap_pc = -1; cyanrt_trap_line = -1; cyanrt_trap_line = -1;
                 return ir;
             }
             return 0;

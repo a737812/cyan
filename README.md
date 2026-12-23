@@ -33,10 +33,11 @@ Hello, Cyan!
   三元 `?:`、`break`/`continue`、递归
 - **表达式**：全部 C 优先级算术/位运算/比较/逻辑运算（`&&` `||` 短路）、复合赋值
   `+= -= *= /= %= &= |= ^= <<= >>=`、前后缀 `++`/`--`、字符字面量 `'A'`、`\xHH` 转义
-- **字符串友好**：`+` 拼接、`==` 比较、`+=` 追加，`str_find/str_replace/str_split/str_upper/str_lower/str_trim/...`
+- **字符串友好**：`+` 拼接、`==`/`!=` 与 `< <= > >=` 比较、`+=` 追加，`str_find/str_replace/str_split/str_upper/str_lower/str_trim/...`
 - **预处理器**：`#include "file"`、`#define NAME VALUE`、`#undef`、`#error`，带精确的 `file:line` 诊断
-- **标准内建库**：字符串、数学（`abs/min/max/pow_i/isqrt/gcd`）、文件（`file_read/file_write/file_exists`）、
-  参数（`arg_count/arg_get`）、`read_line`/`eof`、`time_ms`、`time`（挂钟秒）、`rand`/`srand`、`getenv`、`exit`
+- **标准内建库**：字符串、数学（`abs/min/max/pow_i/isqrt/gcd`）、文件与目录（`file_read/file_write/file_exists/list_dir/make_dir/remove_file/remove_dir/cwd`）、
+  排序（`arr_sort`/`str_sort`）、参数（`arg_count/arg_get`）、`read_line`/`eof`、`time_ms`、`time`（挂钟秒）、`rand`/`srand`、`getenv`、`exit`
+- **带位置的运行时错误**：trap 输出含函数名、源码行号与字节码 pc（CYB v2 行号表，解释器与 AOT 给出）
 - **清晰的字节码**：35 条指令、单字节操作码 + 小端操作数，`cyanvm --dis` 可反汇编
 - **健壮的加载器**：越界/截断/魔数校验，VM 栈溢出保护，除零安全
 

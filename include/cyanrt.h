@@ -50,7 +50,14 @@ enum {
     NAT_GC = 39,          /* gc()                     -> int (freed object count) */
     NAT_SRAND = 40,       /* srand(seed)              -> 0 (seed rand()) */
     NAT_TIME = 41,        /* time()                   -> int (unix epoch seconds) */
-    NAT_COUNT = 42
+    NAT_ARR_SORT = 42,    /* arr_sort(a)              -> int (sort int array in place) */
+    NAT_STR_SORT = 43,    /* str_sort(a)              -> int (sort strings array in place) */
+    NAT_DIR_LIST = 44,    /* list_dir(path)           -> strings (entry names, no . / ..) */
+    NAT_MAKE_DIR = 45,    /* make_dir(path)           -> int (1 ok / 0 fail) */
+    NAT_REMOVE_FILE = 46, /* remove_file(path)        -> int (1 ok / 0 fail) */
+    NAT_CWD = 47,         /* cwd()                    -> string */
+    NAT_REMOVE_DIR = 48,  /* remove_dir(path)         -> int (1 ok / 0 fail) */
+    NAT_COUNT = 49
 };
 
 /* Arity of each native, indexed by NAT_*. */
@@ -78,6 +85,11 @@ void cyanrt_trap(const char *msg);
  * and AOT backends; included in the runtime error message when non-NULL. */
 extern const char *cyanrt_trap_func;
 extern long cyanrt_trap_pc;
+extern long cyanrt_trap_line;     /* direct source line (>=0 when known) */
+/* Optional source line table of the current function (CYB v2): pc -> line. */
+extern const uint32_t *cyanrt_trap_lpcs;
+extern const uint32_t *cyanrt_trap_llns;
+extern uint32_t cyanrt_trap_nlines;
 
 /* Unified native dispatcher (argv[0] = "cyan") */
 int64_t cyanrt_native(int idx, const int64_t *args, int argc);

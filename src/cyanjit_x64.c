@@ -97,6 +97,33 @@ static void call_helper(Buf *b, void *fn) {
     mov_r_imm64(b, 11, (uint64_t)(uintptr_t)fn);
     eb(b, 0x41); eb(b, 0xFF); eb(b, 0xD3);            /* call r11 */
 }
+/* Record trap location (function name, bytecode pc, source line) in the runtime
+ * globals.  Only emitted on rare trap/slow paths, so the hot path pays nothing.
+ * Clobbers rax and r11. */
+static uint32_t jit_line_of(const CybFunc *fn, uint32_t pc) {
+    uint32_t ln = 0;
+    if (fn->nlines) {
+        uint32_t lo = 0, hi = fn->nlines;
+        while (lo < hi) {
+            uint32_t m = (lo + hi) / 2;
+            if (fn->line_pc[m] <= pc) lo = m + 1; else hi = m;
+        }
+        if (lo > 0) ln = fn->line_ln[lo - 1];
+    }
+    return ln;
+}
+static void jit_set_trap_loc(Buf *b, const CybFunc *fn, uint32_t pc) {
+    mov_r_imm64(b, 11, (uint64_t)(uintptr_t)&cyanrt_trap_func);
+    mov_r_imm64(b, 0, (uint64_t)(uintptr_t)fn->name);
+    eb(b, 0x49); eb(b, 0x89); eb(b, 0x03);
+    mov_r_imm64(b, 11, (uint64_t)(uintptr_t)&cyanrt_trap_pc);
+    mov_r_imm64(b, 0, (uint64_t)pc);
+    eb(b, 0x49); eb(b, 0x89); eb(b, 0x03);
+    mov_r_imm64(b, 11, (uint64_t)(uintptr_t)&cyanrt_trap_line);
+    mov_r_imm64(b, 0, (uint64_t)jit_line_of(fn, pc));
+    eb(b, 0x49); eb(b, 0x89); eb(b, 0x03);
+}
+
 /* mov reg, [r12 + disp8] */
 static void load_ctx(Buf *b, int reg, int disp) {
     rex(b, 1, reg >= 8, 0, 1);
@@ -384,14 +411,11 @@ static JitFn compile_func(uint32_t fidx) {
     eb(&b, 0x49); eb(&b, 0x89); eb(&b, 0xFC);       /* mov r12, rdi */
     eb(&b, 0x49); eb(&b, 0x89); eb(&b, 0xE6);       /* mov r14, rsp  (locals base) */
     eb(&b, 0x4D); eb(&b, 0x8D); eb(&b, 0xAE); e32(&b, (uint32_t)(nl * 8)); /* lea r13, [r14 + nl*8] (value stack) */
-    /* record the current function name for trap messages */
-    mov_r_imm64(&b, 11, (uint64_t)(uintptr_t)&cyanrt_trap_func);
-    mov_r_imm64(&b, 0, (uint64_t)(uintptr_t)fn->name);
-    eb(&b, 0x49); eb(&b, 0x89); eb(&b, 0x03);       /* mov [r11], rax */
     /* depth guard: if (ctx->depth >= JVM_MAX_DEPTH) trap; ctx->depth++ */
     eb(&b, 0x49); eb(&b, 0x8B); eb(&b, 0x44); eb(&b, 0x24); eb(&b, (int)(int8_t)offsetof(JitCtx, depth)); /* mov rax, [r12+depth] */
     eb(&b, 0x48); eb(&b, 0x3D); e32(&b, JVM_MAX_DEPTH);  /* cmp rax, JVM_MAX_DEPTH */
     eb(&b, 0x72); size_t okj = b.n; eb(&b, 0);      /* jb ok */
+    jit_set_trap_loc(&b, fn, 0);                    /* only when overflow */
     mov_r_imm64(&b, 7, (uint64_t)(uintptr_t)"stack overflow (recursion too deep)");
     call_helper(&b, (void *)cyanrt_trap);
     b.b[okj] = (uint8_t)(b.n - (okj + 1));
@@ -491,6 +515,7 @@ static JitFn compile_func(uint32_t fidx) {
             jmp_rel32(&b); size_t donej = b.n - 4;
             patch_jump_here(&b, slow1);
             patch_jump_here(&b, slow2);
+            jit_set_trap_loc(&b, fn, pc);                        /* only on b==0 or -1 */
             eb(&b, 0xBA); e32(&b, op == OP_MOD ? 1u : 0u);      /* mov edx, mod */
             call_helper(&b, (void *)jit_divmod);
             patch_jump_here(&b, donej);
@@ -579,6 +604,7 @@ static JitFn compile_func(uint32_t fidx) {
         case OP_CALLN: {
             uint32_t ni = rd_u32(c + pc + 1);
             uint32_t ac = cyanrt_argc[ni];
+            jit_set_trap_loc(&b, fn, pc);                        /* natives may trap */
             eb(&b, 0xBF); e32(&b, ni);               /* mov edi, ni */
             lea_st(&b, 6, -(int32_t)(ac * 8));       /* lea rsi, [st + rbx*8 - ac*8] */
             call_helper(&b, (void *)jit_do_native);
@@ -610,6 +636,10 @@ static JitFn compile_func(uint32_t fidx) {
         }
         case OP_NEWARR:
             st_load(&b, 7, -8);
+            eb(&b, 0x48); eb(&b, 0x85); eb(&b, 0xFF);           /* test rdi, rdi */
+            jcc_rel32(&b, 0x89); size_t nok = b.n - 4;           /* jns ok */
+            jit_set_trap_loc(&b, fn, pc);
+            patch_jump_here(&b, nok);
             call_helper(&b, (void *)rt_newarr);
             st_store(&b, 0, -8);
             call_helper(&b, (void *)cyanrt_gc_poll);
@@ -627,6 +657,7 @@ static JitFn compile_func(uint32_t fidx) {
             jmp_rel32(&b); size_t donej = b.n - 4;
             patch_jump_here(&b, slow);
             patch_jump_here(&b, slow2);
+            jit_set_trap_loc(&b, fn, pc);
             call_helper(&b, (void *)rt_arr_get);
             patch_jump_here(&b, donej);
             dec_rbx(&b);
@@ -647,6 +678,7 @@ static JitFn compile_func(uint32_t fidx) {
             jmp_rel32(&b); size_t donej = b.n - 4;
             patch_jump_here(&b, slow);
             patch_jump_here(&b, slow2);
+            jit_set_trap_loc(&b, fn, pc);
             call_helper(&b, (void *)rt_arr_set);
             patch_jump_here(&b, donej);
             sub_rbx_imm(&b, 3);
@@ -717,7 +749,7 @@ static int64_t jit_call_slow(JitCtx *ctx, uint32_t fidx, const int64_t *args) {
         if (!f) {
             if (g_interp) {
                 int64_t ir = g_interp(fidx, args);
-                cyanrt_trap_func = 0; cyanrt_trap_pc = -1;
+                cyanrt_trap_func = 0; cyanrt_trap_pc = -1; cyanrt_trap_line = -1; cyanrt_trap_line = -1;
                 return ir;
             }
             return 0;
