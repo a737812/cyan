@@ -179,6 +179,12 @@ static void lea_st(Buf *b, int reg, int32_t disp) {
 }
 static void jmp_rel32(Buf *b) { eb(b, 0xE9); e32(b, 0); }
 static void jcc_rel32(Buf *b, uint8_t cc) { eb(b, 0x0F); eb(b, cc); e32(b, 0); }
+/* Patch the rel32 field of a branch previously emitted at byte offset `pos` to
+ * jump to the current end of the buffer. */
+static void patch_jump_here(Buf *b, size_t pos) {
+    int32_t rel = (int32_t)((int64_t)b->n - (int64_t)(pos + 4));
+    memcpy(b->b + pos, &rel, 4);
+}
 
 /* ---- jump fixups ---- */
 typedef struct {
@@ -452,14 +458,28 @@ static JitFn compile_func(uint32_t fidx) {
             rex(&b, 1, 0, 0, 1); eb(&b, 0x0F); eb(&b, 0xAF); eb(&b, 0x44); eb(&b, 0xDD); eb(&b, 0);
             st_store(&b, 0, -8);
             break;
-        case OP_DIV: case OP_MOD:
+        case OP_DIV: case OP_MOD: {
             dec_rbx(&b);
             st_load(&b, 7, -8);        /* rdi = a */
             st_load(&b, 6, 0);         /* rsi = b */
-            eb(&b, 0xBA); e32(&b, op == OP_MOD ? 1u : 0u); /* mov edx, mod */
+            /* fast path: b != 0 && b != -1 -> native idiv (no helper call) */
+            eb(&b, 0x48); eb(&b, 0x85); eb(&b, 0xF6);          /* test rsi, rsi */
+            jcc_rel32(&b, 0x84); size_t slow1 = b.n - 4;        /* jz  slow */
+            eb(&b, 0x48); eb(&b, 0x83); eb(&b, 0xFE); eb(&b, 0xFF); /* cmp rsi, -1 */
+            jcc_rel32(&b, 0x84); size_t slow2 = b.n - 4;        /* je  slow */
+            eb(&b, 0x48); eb(&b, 0x89); eb(&b, 0xF8);           /* mov rax, rdi */
+            eb(&b, 0x48); eb(&b, 0x99);                          /* cqo */
+            eb(&b, 0x48); eb(&b, 0xF7); eb(&b, 0xFE);           /* idiv rsi */
+            if (op == OP_MOD) { eb(&b, 0x48); eb(&b, 0x89); eb(&b, 0xD0); } /* mov rax, rdx */
+            jmp_rel32(&b); size_t donej = b.n - 4;
+            patch_jump_here(&b, slow1);
+            patch_jump_here(&b, slow2);
+            eb(&b, 0xBA); e32(&b, op == OP_MOD ? 1u : 0u);      /* mov edx, mod */
             call_helper(&b, (void *)jit_divmod);
+            patch_jump_here(&b, donej);
             st_store(&b, 0, -8);
             break;
+        }
         case OP_NEG:
             st_load(&b, 0, -8);
             eb(&b, 0x48); eb(&b, 0xF7); eb(&b, 0xD8); /* neg rax */
@@ -564,20 +584,44 @@ static JitFn compile_func(uint32_t fidx) {
             call_helper(&b, (void *)rt_newarr);
             st_store(&b, 0, -8);
             break;
-        case OP_ALOAD:
+        case OP_ALOAD: {
             st_load(&b, 7, -16);  /* arr */
             st_load(&b, 6, -8);   /* idx */
+            /* fast path: arr != NULL && (uint64)idx < len -> direct load */
+            eb(&b, 0x48); eb(&b, 0x85); eb(&b, 0xFF);           /* test rdi, rdi */
+            jcc_rel32(&b, 0x84); size_t slow = b.n - 4;          /* jz slow */
+            eb(&b, 0x48); eb(&b, 0x8B); eb(&b, 0x57); eb(&b, 0xF8); /* mov rdx, [rdi-8] */
+            eb(&b, 0x48); eb(&b, 0x39); eb(&b, 0xD6);            /* cmp rsi, rdx */
+            jcc_rel32(&b, 0x83); size_t slow2 = b.n - 4;         /* jae slow */
+            eb(&b, 0x48); eb(&b, 0x8B); eb(&b, 0x04); eb(&b, 0xF7); /* mov rax, [rdi+rsi*8] */
+            jmp_rel32(&b); size_t donej = b.n - 4;
+            patch_jump_here(&b, slow);
+            patch_jump_here(&b, slow2);
             call_helper(&b, (void *)rt_arr_get);
+            patch_jump_here(&b, donej);
             dec_rbx(&b);
             st_store(&b, 0, -8);
             break;
-        case OP_ASTORE:
+        }
+        case OP_ASTORE: {
             st_load(&b, 7, -24);  /* arr */
             st_load(&b, 6, -16);  /* idx */
             st_load(&b, 2, -8);   /* val */
+            /* fast path: arr != NULL && (uint64)idx < len -> direct store */
+            eb(&b, 0x48); eb(&b, 0x85); eb(&b, 0xFF);           /* test rdi, rdi */
+            jcc_rel32(&b, 0x84); size_t slow = b.n - 4;          /* jz slow */
+            eb(&b, 0x48); eb(&b, 0x8B); eb(&b, 0x4F); eb(&b, 0xF8); /* mov rcx, [rdi-8] */
+            eb(&b, 0x48); eb(&b, 0x39); eb(&b, 0xCE);            /* cmp rsi, rcx */
+            jcc_rel32(&b, 0x83); size_t slow2 = b.n - 4;         /* jae slow */
+            eb(&b, 0x48); eb(&b, 0x89); eb(&b, 0x14); eb(&b, 0xF7); /* mov [rdi+rsi*8], rdx */
+            jmp_rel32(&b); size_t donej = b.n - 4;
+            patch_jump_here(&b, slow);
+            patch_jump_here(&b, slow2);
             call_helper(&b, (void *)rt_arr_set);
+            patch_jump_here(&b, donej);
             sub_rbx_imm(&b, 3);
             break;
+        }
         case OP_ALEN:
             st_load(&b, 7, -8);
             call_helper(&b, (void *)rt_arr_len);
@@ -675,8 +719,11 @@ static int64_t jit_call_func(uint32_t fidx, const int64_t *args) {
     }
     int64_t *locals = fr->locals;
     int64_t *st = fr->st;
-    memset(locals, 0, sizeof(int64_t) * JVM_LOCALS);
-    memset(st, 0, sizeof(int64_t) * (size_t)need);
+    /* Only the slots the function actually declares need clearing (the rest
+     * are unreachable); the value stack is write-before-read by construction. */
+    int nl = g_p->funcs[fidx].nlocals;
+    if (nl > JVM_LOCALS) nl = JVM_LOCALS;
+    memset(locals, 0, sizeof(int64_t) * (size_t)nl);
     JitCtx ctx;
     ctx.locals = locals;
     ctx.st = st;

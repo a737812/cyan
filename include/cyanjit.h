@@ -6,7 +6,7 @@
 
 typedef int64_t (*JitInterpFn)(uint32_t fidx, const int64_t *args);
 
-/* Interpreter fallback callback (set by avm.c). */
+/* Interpreter fallback callback (set by cyanvm.c). */
 void jit_set_interp(JitInterpFn fn);
 /* Non-zero when this build has a native machine-code backend for the host arch. */
 int jit_available(void);

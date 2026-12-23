@@ -3,7 +3,7 @@
 **Cyan** 是一个自包含、零依赖、速度优先的系统级编程语言：语法是精炼的 C 子集（并做了大量现代化补全），
 编译成紧凑的 **Cyan 字节码（`.cyb`）**，由三种后端执行：
 
-- `cyanvm` — 栈式字节码虚拟机，内含 **x86_64 / AArch64 机器码 JIT**（进程内直接生成原生代码）
+- `cyanvm`（短名 **`cvm`**，安装时自动建符号链接）— 栈式字节码虚拟机，内含 **x86_64 / AArch64 机器码 JIT**（进程内直接生成原生代码）
 - `cyanaot` — 提前编译（AOT）：`.cyb` → C → 本机 ELF 可执行文件（内置运行时，单个二进制即可工作）
 - `cyanc` — 编译器：`.cy` → `.cyb`（内建预处理器）
 - `cyanas` — 字节码汇编器：`.cya` → `.cyb`
@@ -23,6 +23,8 @@ Hello, Cyan!
 - **三种执行后端一致性**：解释器 / JIT / AOT 由同一套测试逐字节比对输出（含 trap 行为与退出码）
 - **确定的失败语义**：除零、取模零、数组越界、递归过深统一为 `cyan: runtime error: ...` + 退出码 70，
   三后端一致；递归上限 2000 帧，帧放在堆上，不会栈溢出段错误
+- **完整 64 位整数**：所有 `int` 运算为 64 位，整数字面量（十进制/十六进制）支持完整 64 位范围，
+  不会截断为 32 位；`const` 强制只读
 - **完整的数据模型**：`int`（64 位）、`string`（共享可变缓冲区，`+=` 原地追加摊还 O(1)、`+` 新建、`str_copy` 独立副本）、
   `strings`（字符串数组）、`int a[N]`、`bool`、`const`（强制只读），全局变量与数组，C 风格数组形参 `int a[]`
 - **现代控制流**：`if/else`、`while`、`for`、`do..while`、`switch/case/default`（含贯穿与 `break`/`continue`）、
@@ -52,6 +54,7 @@ make install    # 安装到 /usr/bin（可加 DESTDIR=）
 cyanc prog.cy -o prog.cyb        # 编译（省略 -o 时默认同名 .cyb）
 cyanc -E prog.cy                 # 只预处理
 cyanvm prog.cyb [args...]        # 运行（JIT 默认开启；CYAN_JIT=0 强制解释器）
+cvm prog.cyb [args...]           # 同 cyanvm（安装时创建的短名符号链接）
 cyanvm --dis prog.cyb            # 反汇编
 cyanaot prog.cyb -o prog         # 提前编译为本机可执行文件
 cyanas prog.cya -o prog.cyb      # 从字节码汇编
@@ -110,6 +113,20 @@ int main() {
 > 若存在越界访问，重新编译后将从“静默错值”变为“当场终止”**，升级前请检查下标边界。
 > 除零/取模零、递归超过 2000 帧、`const` 赋值、`string` 共享可变缓冲区等语义变化与逐项迁移建议，
 > 见 [docs/language.md §12](docs/language.md#12-从-aether-c--v100-迁移破坏性变更)。
+
+## 性能基准
+
+`benchmarks/` 下提供 `fib`、`loop`、`array`、`str` 四个基准，`bash benchmarks/run.sh` 会在
+解释器 / JIT / AOT 三个后端上分别计时。当前 x86_64 实测（注：AOT 默认 `-O3`，JIT 内联除模与数组快路径）：
+
+| benchmark | 解释器 | JIT | AOT |
+|---|---:|---:|---:|
+| `fib(32)` | 0.128 s | 0.153 s | 0.010 s |
+| 20M 次 `i % 7` 循环 | 0.465 s | 0.096 s | 0.016 s |
+| 10M 次数组读取 | 0.240 s | 0.045 s | 0.015 s |
+| 200k 次 `+=` 拼接 | 0.007 s | 0.003 s | 0.002 s |
+
+详细说明见 [benchmarks/RESULTS.md](benchmarks/RESULTS.md)。
 
 ## 目录结构
 

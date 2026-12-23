@@ -600,8 +600,9 @@ static int64_t jit_call_func(uint32_t fidx, const int64_t *args) {
     }
     int64_t *locals = fr->locals;
     int64_t *st = fr->st;
-    memset(locals, 0, sizeof(int64_t) * JVM_LOCALS);
-    memset(st, 0, sizeof(int64_t) * (size_t)need);
+    int nl = g_p->funcs[fidx].nlocals;
+    if (nl > JVM_LOCALS) nl = JVM_LOCALS;
+    memset(locals, 0, sizeof(int64_t) * (size_t)nl);
     JitCtx ctx;
     ctx.locals = locals;
     ctx.st = st;

@@ -385,7 +385,7 @@ int main(int argc, char **argv) {
     args[ai++] = cc;
     if (!is_tcc) {
         const char *opt = getenv("CYAN_AOT_OPT");
-        args[ai++] = (char *)(opt && *opt ? opt : "-O2");
+        args[ai++] = (char *)(opt && *opt ? opt : "-O3");
         args[ai++] = "-fwrapv";
         args[ai++] = "-w";
     }

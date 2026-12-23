@@ -309,18 +309,26 @@ static void tokenize(const char *src) {
             continue;
         }
         if (isdigit((unsigned char)c)) {
-            int s = i; long long v = 0;
+            int s = i; unsigned long long v = 0;
             if (c == '0' && (src[i + 1] == 'x' || src[i + 1] == 'X')) {
                 i += 2;
-                while (isxdigit((unsigned char)src[i]) && i - s < 18) {
+                int nd = 0;
+                while (isxdigit((unsigned char)src[i])) {
+                    if (nd >= 16) die(line, "hex literal too large (max 64 bits)");
                     char h = src[i];
                     int d = (h >= '0' && h <= '9') ? h - '0' : ((h | 32) - 'a' + 10);
-                    v = v * 16 + d; i++;
+                    v = v * 16 + (unsigned long long)d; i++; nd++;
                 }
+                if (nd == 0) die(line, "empty hex literal");
             } else {
-                while (isdigit((unsigned char)src[i])) { v = v * 10 + (src[i] - '0'); i++; }
+                while (isdigit((unsigned char)src[i])) {
+                    unsigned d = (unsigned)(src[i] - '0');
+                    if (v > (9223372036854775807ULL - d) / 10ULL)
+                        die(line, "integer literal out of range (max 9223372036854775807)");
+                    v = v * 10 + d; i++;
+                }
             }
-            add_tok(TK_NUM, src + s, i - s, v, line);
+            add_tok(TK_NUM, src + s, i - s, (long long)v, line);
             continue;
         }
         if (c == '\'') {
@@ -437,6 +445,22 @@ static void emit32(uint32_t v) {
     emit1((int)((v >> 16) & 0xff)); emit1((int)((v >> 24) & 0xff));
 }
 static void emit16(uint16_t v) { emit1(v & 0xff); emit1((v >> 8) & 0xff); }
+/* Push an arbitrary 64-bit integer constant using only CYB v1 opcodes: small
+ * values fit the i32 immediate of push directly; larger ones are assembled as
+ * (hi_part << 32) + lo_signed (with a carry when the low word is negative). */
+static void emit_push_i64(int64_t v) {
+    if (v >= -2147483647LL - 1 && v <= 2147483647LL) {
+        emit1(OP_PUSH); emit32((uint32_t)(int32_t)v);
+        return;
+    }
+    uint64_t u = (uint64_t)v;
+    int64_t hi = (int64_t)(int32_t)(uint32_t)(u >> 32);
+    int64_t lo = (int64_t)(int32_t)(uint32_t)u;
+    if (lo < 0) hi++;
+    emit_push_i64(hi);
+    emit1(OP_PUSH); emit32(32); emit1(OP_SHL);
+    if (lo != 0) { emit_push_i64(lo); emit1(OP_ADD); }
+}
 static void patch32(uint32_t at, int32_t v) {
     Func *f = out();
     f->code[at] = (uint8_t)(v & 0xff); f->code[at + 1] = (uint8_t)((v >> 8) & 0xff);
@@ -469,7 +493,7 @@ static int func_idx(const char *name) {
 typedef struct { int brk[64]; int nbrk; int cont[64]; int ncont; int is_switch; } Loop;
 static Loop loops[32]; static int nloop;
 
-typedef struct { int gidx; int type; int32_t ival; int alen; char sval[256]; } GInit;
+typedef struct { int gidx; int type; int64_t ival; int alen; char sval[256]; } GInit;
 static GInit ginits[512]; static int nginits;
 
 /* ---------------- builtins ---------------- */
@@ -601,7 +625,7 @@ static int parse_primary(int *t) {
         emit1(OP_PUSH); emit32(0); next(); *t = TY_INT; return 0;
     }
     if (tk->kind == TK_NUM) {
-        emit1(OP_PUSH); emit32((uint32_t)tk->val); next(); *t = TY_INT; return 0;
+        emit_push_i64(tk->val); next(); *t = TY_INT; return 0;
     }
     if (tk->kind == TK_STR) {
         uint32_t ci = const_idx(tk->text);
@@ -1282,7 +1306,7 @@ static void parse_stmt(void) {
                     if (i < ntok && toks[i].kind == TK_PUNCT && strcmp(toks[i].text, "-") == 0) { neg = 1; i++; }
                     if (i >= ntok || toks[i].kind != TK_NUM) die(tk->line, "case label must be an integer constant");
                     if (ncase >= SW_MAX) die(tk->line, "too many case labels in one switch (max %d)", SW_MAX);
-                    vals[ncase++] = neg ? -toks[i].val : toks[i].val;
+                    vals[ncase++] = neg ? (int64_t)(-(uint64_t)toks[i].val) : (int64_t)toks[i].val;
                     i++;
                     continue;
                 }
@@ -1298,7 +1322,7 @@ static void parse_stmt(void) {
             for (int j = 0; j < i; j++)
                 if (vals[j] == vals[i]) die(line, "duplicate case value %lld", (long long)vals[i]);
             emit1(OP_LOAD); emit16((uint16_t)tsw);
-            emit1(OP_PUSH); emit32((uint32_t)(int32_t)vals[i]);
+            emit_push_i64(vals[i]);
             emit1(OP_EQ);
             jmp_at[i] = emit_jmp(OP_JNZ);
             seen[i] = 0;
@@ -1491,7 +1515,7 @@ static void parse_global(int ty) {
                 gi.ival = strcmp(cur()->text, "true") == 0 ? 1 : 0;
                 next();
             } else if (cur()->kind == TK_NUM) {
-                gi.ival = (int32_t)(neg ? -cur()->val : cur()->val);
+                gi.ival = neg ? (int64_t)(-(uint64_t)cur()->val) : (int64_t)cur()->val;
                 next();
             } else {
                 die(line, "global initializer must be a constant");
@@ -1521,7 +1545,7 @@ static void build_init_function(void) {
             emit1(OP_PUSH); emit32((uint32_t)g->alen);
             emit1(OP_NEWARR);
         } else if (g->type == TY_INT) {
-            emit1(OP_PUSH); emit32((uint32_t)g->ival);
+            emit_push_i64(g->ival);
         } else {
             emit1(OP_PUSHS); emit32(const_idx(g->sval));
         }

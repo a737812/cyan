@@ -1,5 +1,5 @@
-/* cyanvm — Cyan bytecode interpreter
- * usage: avm run app.abc [args...] | avm app.abc [args...] | avm --dis app.abc
+/* cyanvm — Cyan bytecode interpreter (+ x86_64/AArch64 JIT), also installed as "cvm"
+ * usage: cyanvm run app.cyb [args...] | cyanvm app.cyb [args...] | cyanvm --dis app.cyb
  */
 #include "cyan.h"
 #include "cyanrt.h"
@@ -80,9 +80,12 @@ static int64_t vm_call(uint32_t fidx, const int64_t *args) {
     uint32_t pc = 0, n = fn->code_len;
     const uint8_t *c = fn->code;
     int i, np = fn->nparams;
+    int nl = fn->nlocals;
     if (np > VM_LOCALS) np = VM_LOCALS;
+    if (nl > VM_LOCALS) nl = VM_LOCALS;
+    if (nl < np) nl = np;
     for (i = 0; i < np; i++) locals[i] = args ? args[i] : 0;
-    for (i = np; i < VM_LOCALS; i++) locals[i] = 0;
+    for (i = np; i < nl; i++) locals[i] = 0;
 
     while (pc < n) {
         uint8_t op = c[pc++];

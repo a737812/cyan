@@ -1,5 +1,26 @@
 # Changelog
 
+## v1.1.0
+
+性能与完备性更新：
+
+### 语言修正
+- **完整 64 位整数常量**：`int` 字面量不再截断为 32 位（`5000000000`、`0xFFFFFFFFFFFFFFFF`、
+  `9223372036854775807`、`0x8000000000000000` 等在三后端结果一致），全局初始化与 `switch case`
+  标签同样支持；十进制字面量溢出在编译期报 `integer literal out of range`，十六进制超过 64 位报错。
+- 新增 `tests/cases/int64_literals.cy` 覆盖上述场景（共 41 项测试）。
+
+### 性能
+- 解释器：每次函数调用的局部槽位只清零声明数量（原来清零全部 256 槽），递归调用约快 2.4×。
+- JIT：x86_64 后端内联整数除/模的快速路径（不再每次调用 C helper，除零/`-1` 溢出仍走 helper 保持 trap 语义），
+  内联数组读写的边界检查快速路径（越界/空指针仍走 helper trap）；每帧只清零声明数量的局部槽位。
+- AOT：默认优化级别 `-O2` → `-O3`（可用 `CYAN_AOT_OPT` 覆盖）。
+- 新增 `benchmarks/`（`fib`、`loop`、`array`、`str`）与 `benchmarks/run.sh`，结果见 `benchmarks/RESULTS.md`。
+
+### 命名
+- 清理最后残留的旧名（注释中的 `avm` / `.abc`）；`make` 与 `make install` 现在同时提供短名 `cvm`
+  （指向 `cyanvm` 的符号链接），文档统一以 `cyanvm`（`cvm`）表述。
+
 ## v1.0.2
 
 ### 修复
