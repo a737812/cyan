@@ -16,6 +16,18 @@ static CybProgram g_prog;
 static int64_t *g_globals = NULL;
 static int g_depth = 0;
 
+/* Inline GC root-frame stack updates (kept in cyanrt.c) to avoid two function
+ * calls per interpreter/JIT call. */
+#define VM_GC_PUSH(p, n) do { \
+    if (cyanrt_gc_nregions < CYAN_GC_MAX_REGIONS) { \
+        cyanrt_gc_regions[cyanrt_gc_nregions] = (const int64_t *)(p); \
+        cyanrt_gc_region_n[cyanrt_gc_nregions] = (unsigned long)(n); \
+        cyanrt_gc_nregions++; \
+    } \
+} while (0)
+#define VM_GC_POP() do { if (cyanrt_gc_nregions > 0) cyanrt_gc_nregions--; } while (0)
+
+
 /* argument count per native index 0..31 */
 
 static int32_t rd_i32(const uint8_t *c) {
@@ -64,6 +76,10 @@ static int vm_reserve(int64_t **stp, int *cap, int need) {
     if (!ns) return 0;
     *stp = ns;
     *cap = nc;
+    if (cyanrt_gc_nregions > 0) {
+        cyanrt_gc_regions[cyanrt_gc_nregions - 1] = ns;
+        cyanrt_gc_region_n[cyanrt_gc_nregions - 1] = (unsigned long)nc;
+    }
     return 1;
 }
 
@@ -86,6 +102,10 @@ static int64_t vm_call(uint32_t fidx, const int64_t *args) {
     if (nl < np) nl = np;
     for (i = 0; i < np; i++) locals[i] = args ? args[i] : 0;
     for (i = np; i < nl; i++) locals[i] = 0;
+    /* GC roots: this frame's locals and its (possibly empty) value stack.
+     * vm_reserve() refreshes the top region whenever it reallocs the stack. */
+    VM_GC_PUSH(locals, VM_LOCALS);
+    VM_GC_PUSH(st, stcap);
 
     while (pc < n) {
         uint8_t op = c[pc++];
@@ -216,15 +236,18 @@ static int64_t vm_call(uint32_t fidx, const int64_t *args) {
             sp -= ac;
             if (!vm_reserve(&st, &stcap, sp + 1)) goto bad;
             st[sp++] = r;
+            cyanrt_gc_poll();
             break;
         }
         case OP_RET:
             fr->st = st; fr->cap = stcap;
+            VM_GC_POP(); VM_GC_POP();
             g_depth--;
             return sp > 0 ? st[--sp] : 0;
         case OP_NEWARR: {
             if (sp < 1) goto bad;
             st[sp - 1] = (int64_t)(intptr_t)rt_newarr(st[sp - 1]);
+            cyanrt_gc_poll();
             break;
         }
         case OP_ALOAD: {
@@ -250,6 +273,7 @@ static int64_t vm_call(uint32_t fidx, const int64_t *args) {
         }
         case OP_HALT:
             fr->st = st; fr->cap = stcap;
+            VM_GC_POP(); VM_GC_POP();
             g_depth--;
             return 0;
         default:
@@ -258,6 +282,7 @@ static int64_t vm_call(uint32_t fidx, const int64_t *args) {
         }
     }
     fr->st = st; fr->cap = stcap;
+    VM_GC_POP(); VM_GC_POP();
     g_depth--;
     return 0;
 bad:
@@ -336,6 +361,9 @@ int main(int argc, char **argv) {
     for (uint32_t i = 0; i < g_prog.nconst; i++)
         g_prog.consts[i] = (char *)(intptr_t)rt_str_from_literal(g_prog.consts[i]);
     cyanrt_init(argc - argi - 1, argv + argi + 1);
+    cyanrt_gc_set_stack(&argi);
+    cyanrt_gc_set_globals(g_globals, g_prog.nglob);
+    cyanrt_gc_add_root(g_prog.consts, g_prog.nconst);
     jit_set_interp(interp_call);
     int64_t r = 0;
     if (!jit_run(&g_prog, g_globals, g_prog.entry, &r)) r = vm_call(g_prog.entry, NULL);

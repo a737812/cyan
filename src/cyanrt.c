@@ -15,6 +15,17 @@ static int g_argc = 0;
 static char **g_argv = 0;
 static int g_eof = 0;
 
+/* Shared mutable string handle: see docs/language.md. Defined up here because
+ * the garbage collector (below) needs its layout when sweeping. */
+typedef struct CStr {
+    int64_t len;
+    int64_t cap;
+    char *data;
+} CStr;
+
+static void gc_register_obj(void *ptr, int kind, rt_size_t bytes, int64_t len);
+static uintptr_t g_gc_stack_top;
+
 const unsigned char cyanrt_argc[NAT_COUNT] = {
     /*  0 PRINT        */ 1,
     /*  1 PRINT_INT    */ 1,
@@ -55,11 +66,18 @@ const unsigned char cyanrt_argc[NAT_COUNT] = {
     /* 36 STR_COPY     */ 1,
     /* 37 EOF          */ 0,
     /* 38 FILE_EXISTS  */ 1,
+    /* 39 GC           */ 0,
 };
 
 void cyanrt_init(int argc, char **argv) {
     g_argc = argc;
     g_argv = argv;
+    /* argv points into the initial process stack, above every program frame:
+     * it is a safe upper bound for the conservative stack scan. */
+    if (argv) {
+        uintptr_t top = (uintptr_t)(argv + argc + 1) + 64u;
+        if (top > g_gc_stack_top) g_gc_stack_top = top;
+    }
 }
 
 static void *xmalloc(rt_size_t n) {
@@ -83,7 +101,9 @@ int64_t *rt_newarr(int64_t n) {
     int64_t *raw = (int64_t *)xmalloc((rt_size_t)(n + 1) * sizeof(int64_t));
     raw[0] = n;
     for (int64_t i = 1; i <= n; i++) raw[i] = 0;
-    return raw + 1;
+    int64_t *a = raw + 1;
+    gc_register_obj(a, 2, (rt_size_t)(n + 1) * sizeof(int64_t), n);
+    return a;
 }
 int64_t rt_arr_len(const int64_t *a) { return a ? a[-1] : 0; }
 int64_t rt_arr_get(const int64_t *a, int64_t i) {
@@ -98,11 +118,208 @@ void rt_arr_set(int64_t *a, int64_t i, int64_t v) {
 }
 
 /* ---------------- strings (shared mutable buffers) ---------------- */
-typedef struct CStr {
+
+/* ---------------- conservative mark/sweep GC ----------------
+ * Strings (CStr handles) and arrays (data pointers returned by rt_newarr) are
+ * tracked in a linked list + pointer hash set.  Collection only happens at
+ * explicit safe points (cyanrt_gc_poll after allocating bytecodes / explicit
+ * gc()), scans registered roots (globals, constant pools, VM/JIT heap frames)
+ * plus the native C stack and callee-saved registers conservatively for AOT
+ * frames, and frees every unreachable object. */
+#define GC_KIND_STR 1
+#define GC_KIND_ARR 2
+#define GC_MAX_REGIONS CYAN_GC_MAX_REGIONS
+typedef struct GcObj {
+    struct GcObj *next;
+    void *ptr;
+    rt_size_t bytes;
     int64_t len;
-    int64_t cap;
-    char *data;
-} CStr;
+    int kind, mark;
+} GcObj;
+static GcObj *g_gc_list = 0;
+static GcObj **g_gc_ht = 0;
+static rt_size_t g_gc_htcap = 0, g_gc_htcount = 0;
+static rt_size_t g_gc_bytes = 0, g_gc_live = 0;
+static rt_size_t g_gc_limit = 8u * 1024u * 1024u;
+static int g_gc_pending = 0;
+const int64_t *cyanrt_gc_regions[GC_MAX_REGIONS];
+unsigned long cyanrt_gc_region_n[GC_MAX_REGIONS];
+int cyanrt_gc_nregions = 0;
+static int64_t *g_gc_globals = 0;
+static rt_size_t g_gc_nglobals = 0;
+static GcObj **g_mark_stack = 0;
+static rt_size_t g_mark_cap = 0, g_mark_n = 0;
+
+static rt_size_t gc_hash_ptr(const void *p) {
+    uint64_t x = (uint64_t)(uintptr_t)p;
+    x >>= 4;
+    x ^= x >> 33; x *= 0xff51afd7ed558ccdULL; x ^= x >> 33;
+    return (rt_size_t)x;
+}
+static void gc_ht_insert(GcObj *o) {
+    rt_size_t m = g_gc_htcap - 1, i = gc_hash_ptr(o->ptr) & m;
+    while (g_gc_ht[i]) i = (i + 1) & m;
+    g_gc_ht[i] = o;
+    g_gc_htcount++;
+}
+static void gc_ht_build(rt_size_t cap) {
+    GcObj **nt = (GcObj **)xmalloc(cap * sizeof(GcObj *));
+    memset(nt, 0, cap * sizeof(GcObj *));
+    if (g_gc_ht) free(g_gc_ht);
+    g_gc_ht = nt; g_gc_htcap = cap; g_gc_htcount = 0;
+    for (GcObj *o = g_gc_list; o; o = o->next) gc_ht_insert(o);
+}
+static GcObj *gc_ht_find(const void *p) {
+    if (!g_gc_ht) return 0;
+    rt_size_t m = g_gc_htcap - 1, i = gc_hash_ptr(p) & m;
+    while (g_gc_ht[i]) {
+        if (g_gc_ht[i]->ptr == p) return g_gc_ht[i];
+        i = (i + 1) & m;
+    }
+    return 0;
+}
+static void gc_register_obj(void *ptr, int kind, rt_size_t bytes, int64_t len) {
+    GcObj *o = (GcObj *)malloc(sizeof(GcObj));
+    if (!o) return; /* untracked object: leaked, never crashes */
+    o->ptr = ptr; o->kind = kind; o->bytes = bytes; o->len = len; o->mark = 0;
+    o->next = g_gc_list; g_gc_list = o;
+    g_gc_bytes += bytes; g_gc_live++;
+    if (!g_gc_ht || (g_gc_htcount + 1) * 10 >= g_gc_htcap * 7) {
+        rt_size_t nc = g_gc_htcap ? g_gc_htcap * 2 : 1024;
+        while ((g_gc_live + 1) * 10 >= nc * 7) nc *= 2;
+        gc_ht_build(nc);
+    } else gc_ht_insert(o);
+    if (g_gc_bytes > g_gc_limit) g_gc_pending = 1;
+}
+static void gc_mark_obj(GcObj *o) {
+    if (!o || o->mark) return;
+    o->mark = 1;
+    if (g_mark_n == g_mark_cap) {
+        rt_size_t nc = g_mark_cap ? g_mark_cap * 2 : 1024;
+        GcObj **ns = (GcObj **)realloc(g_mark_stack, nc * sizeof(GcObj *));
+        if (!ns) return;
+        g_mark_stack = ns; g_mark_cap = nc;
+    }
+    g_mark_stack[g_mark_n++] = o;
+}
+static void gc_mark_word(int64_t w) {
+    if (!w) return;
+    GcObj *o = gc_ht_find((const void *)(intptr_t)w);
+    if (o) gc_mark_obj(o);
+}
+static void gc_scan_range(const int64_t *p, rt_size_t n) {
+    for (rt_size_t i = 0; i < n; i++) gc_mark_word(p[i]);
+}
+#if (defined(__x86_64__) || defined(__amd64__)) && defined(__GNUC__) && !defined(__TINYC__)
+extern void cyan_gc_capture_regs(uintptr_t *out);
+__asm__(".text\n.globl cyan_gc_capture_regs\n.type cyan_gc_capture_regs,@function\n"
+        "cyan_gc_capture_regs:\n\tmovq %rbx, 0(%rdi)\n\tmovq %rbp, 8(%rdi)\n\t"
+        "movq %r12, 16(%rdi)\n\tmovq %r13, 24(%rdi)\n\tmovq %r14, 32(%rdi)\n\t"
+        "movq %r15, 40(%rdi)\n\tret\n");
+#elif defined(__aarch64__) && defined(__GNUC__) && !defined(__TINYC__)
+extern void cyan_gc_capture_regs(uintptr_t *out);
+__asm__(".text\n.globl cyan_gc_capture_regs\n.type cyan_gc_capture_regs,%function\n"
+        "cyan_gc_capture_regs:\n\tstp x19, x20, [x0, #0]\n\tstp x21, x22, [x0, #16]\n\t"
+        "stp x23, x24, [x0, #32]\n\tstp x25, x26, [x0, #48]\n\tstp x27, x28, [x0, #64]\n\t"
+        "stp x29, x30, [x0, #80]\n\tret\n");
+#else
+static void cyan_gc_capture_regs(uintptr_t *out) { out[0] = 0; }
+#endif
+static void gc_scan_stack_and_regs(void) {
+    uintptr_t regs[16];
+    memset(regs, 0, sizeof(regs));
+    cyan_gc_capture_regs(regs);
+    for (int i = 0; i < 16; i++) gc_mark_word((int64_t)(intptr_t)regs[i]);
+    if (g_gc_stack_top) {
+        volatile int64_t anchor = 0;
+        uintptr_t lo = (uintptr_t)&anchor, hi = g_gc_stack_top;
+        if (lo > hi) { uintptr_t t = lo; lo = hi; hi = t; }
+        lo = (lo + 7u) & ~(uintptr_t)7u;
+        for (uintptr_t a = lo; a + 8 <= hi; a += 8) {
+            int64_t w;
+            memcpy(&w, (const void *)a, 8);
+            gc_mark_word(w);
+        }
+    }
+}
+void cyanrt_gc_set_stack(void *anchor) {
+    if ((uintptr_t)anchor > g_gc_stack_top) g_gc_stack_top = (uintptr_t)anchor;
+}
+void cyanrt_gc_set_globals(void *p, unsigned long n) {
+    g_gc_globals = (int64_t *)p; g_gc_nglobals = (rt_size_t)n;
+}
+void cyanrt_gc_add_root(const void *p, unsigned long n) {
+    if (cyanrt_gc_nregions < GC_MAX_REGIONS) {
+        cyanrt_gc_regions[cyanrt_gc_nregions] = (const int64_t *)p;
+        cyanrt_gc_region_n[cyanrt_gc_nregions] = (rt_size_t)n;
+        cyanrt_gc_nregions++;
+    }
+}
+void cyanrt_gc_push_frame(const void *p, unsigned long n) {
+    if (cyanrt_gc_nregions < GC_MAX_REGIONS) {
+        cyanrt_gc_regions[cyanrt_gc_nregions] = (const int64_t *)p;
+        cyanrt_gc_region_n[cyanrt_gc_nregions] = (rt_size_t)n;
+        cyanrt_gc_nregions++;
+    }
+}
+void cyanrt_gc_pop_frame(void) { if (cyanrt_gc_nregions > 0) cyanrt_gc_nregions--; }
+void cyanrt_gc_update_top(const void *p, unsigned long n) {
+    if (cyanrt_gc_nregions > 0) {
+        cyanrt_gc_regions[cyanrt_gc_nregions - 1] = (const int64_t *)p;
+        cyanrt_gc_region_n[cyanrt_gc_nregions - 1] = (rt_size_t)n;
+    }
+}
+int64_t cyanrt_gc_collect(void) {
+    g_gc_pending = 0;
+    g_mark_n = 0;
+    for (int i = 0; i < cyanrt_gc_nregions; i++)
+        if (cyanrt_gc_regions[i]) gc_scan_range(cyanrt_gc_regions[i], cyanrt_gc_region_n[i]);
+    if (g_gc_globals) gc_scan_range(g_gc_globals, g_gc_nglobals);
+    gc_scan_stack_and_regs();
+    while (g_mark_n > 0) {
+        GcObj *o = g_mark_stack[--g_mark_n];
+        if (o->kind == GC_KIND_ARR) {
+            const int64_t *a = (const int64_t *)o->ptr;
+            for (int64_t i = 0; i < o->len; i++) gc_mark_word(a[i]);
+        }
+    }
+    int64_t freed = 0;
+    GcObj **pp = &g_gc_list;
+    g_gc_bytes = 0; g_gc_live = 0;
+    while (*pp) {
+        GcObj *o = *pp;
+        if (o->mark) {
+            o->mark = 0;
+            g_gc_bytes += o->bytes; g_gc_live++;
+            pp = &o->next;
+        } else {
+            *pp = o->next;
+            if (o->kind == GC_KIND_STR) {
+                CStr *s = (CStr *)o->ptr;
+                if (s) { free(s->data); free(s); }
+            } else {
+                free((char *)o->ptr - sizeof(int64_t));
+            }
+            free(o);
+            freed++;
+        }
+    }
+    if (g_gc_ht) { free(g_gc_ht); g_gc_ht = 0; g_gc_htcap = 0; g_gc_htcount = 0; }
+    if (g_gc_live) {
+        rt_size_t nc = 1024;
+        while ((g_gc_live + 1) * 10 >= nc * 7) nc *= 2;
+        gc_ht_build(nc);
+    }
+    g_gc_limit = g_gc_bytes * 2;
+    if (g_gc_limit < 8u * 1024u * 1024u) g_gc_limit = 8u * 1024u * 1024u;
+    return freed;
+}
+void cyanrt_gc_poll(void) {
+    if (g_gc_pending) (void)cyanrt_gc_collect();
+}
+static void gc_register_str(CStr *s, int64_t cap) {
+    gc_register_obj(s, GC_KIND_STR, (rt_size_t)sizeof(CStr) + (rt_size_t)cap, 0);
+}
 
 static CStr *S(int64_t h) { return (CStr *)(intptr_t)h; }
 static const char *sdata(int64_t h) {
@@ -120,6 +337,7 @@ static int64_t cstr_alloc(int64_t len, int64_t cap) {
     s->cap = cap;
     s->data = (char *)xmalloc((rt_size_t)cap);
     s->data[len] = 0;
+    gc_register_str(s, cap);
     return (int64_t)(intptr_t)s;
 }
 static void cstr_reserve(CStr *s, int64_t need) {
@@ -454,6 +672,8 @@ int64_t cyanrt_native(int idx, const int64_t *a, int argc) {
         return rt_isqrt(a[0]);
     case NAT_GCD:
         return rt_gcd(a[0], a[1]);
+    case NAT_GC:
+        return cyanrt_gc_collect();
     default:
         fprintf(stderr, "cyanrt: unknown native %d\n", idx);
         return 0;

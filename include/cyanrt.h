@@ -47,7 +47,8 @@ enum {
     NAT_STR_COPY = 36,    /* str_copy(s)              -> str (independent copy) */
     NAT_EOF = 37,         /* eof()                    -> int (last read_line hit EOF) */
     NAT_FILE_EXISTS = 38, /* file_exists(path)        -> int */
-    NAT_COUNT = 39
+    NAT_GC = 39,          /* gc()                     -> int (freed object count) */
+    NAT_COUNT = 40
 };
 
 /* Arity of each native, indexed by NAT_*. */
@@ -77,5 +78,22 @@ int64_t cyanrt_native(int idx, const int64_t *args, int argc);
 
 /* Must be called once at program start with the program argv. */
 void cyanrt_init(int argc, char **argv);
+
+/* Garbage collector interface (conservative mark/sweep over string handles and
+ * arrays).  The VM/JIT register their heap frames; AOT relies on the C stack.
+ * cyanrt_gc_poll() is cheap and only collects when the allocation threshold
+ * has been crossed; gc() calls cyanrt_gc_collect() directly. */
+#define CYAN_GC_MAX_REGIONS 16384
+extern const int64_t *cyanrt_gc_regions[CYAN_GC_MAX_REGIONS];
+extern unsigned long cyanrt_gc_region_n[CYAN_GC_MAX_REGIONS];
+extern int cyanrt_gc_nregions;
+void cyanrt_gc_set_stack(void *anchor);
+void cyanrt_gc_set_globals(void *p, unsigned long nwords);
+void cyanrt_gc_add_root(const void *p, unsigned long nwords);
+void cyanrt_gc_push_frame(const void *p, unsigned long nwords);
+void cyanrt_gc_pop_frame(void);
+void cyanrt_gc_update_top(const void *p, unsigned long nwords);
+void cyanrt_gc_poll(void);
+int64_t cyanrt_gc_collect(void);
 
 #endif

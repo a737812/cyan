@@ -29,15 +29,14 @@ int jit_available(void) { return 1; }
 #define JVM_LOCALS 256
 #define JVM_MAX_DEPTH 2000
 
-typedef struct {
-    int64_t *locals;   /* offset 0  */
-    int64_t *st;       /* offset 8  */
-    int64_t *globals;  /* offset 16 */
-    char **consts;     /* offset 24 */
-    int64_t sp;        /* offset 32 */
-} JitCtx;
-
+typedef struct JitCtx JitCtx;
 typedef int64_t (*JitFn)(JitCtx *ctx, const int64_t *args);
+struct JitCtx {
+    int64_t *globals;  /* offset 0  */
+    char **consts;     /* offset 8  */
+    int64_t depth;     /* offset 16 */
+    JitFn *cache;      /* offset 24 */
+};
 
 static CybProgram *g_p;
 static JitInterpFn g_interp;
@@ -54,12 +53,7 @@ static int64_t jit_divmod(int64_t a, int64_t b, int64_t mod) {
     return mod ? a % b : a / b;
 }
 
-static int64_t jit_call_func(uint32_t fidx, const int64_t *args);
-
-static int64_t jit_do_call(JitCtx *ctx, uint32_t fidx, const int64_t *args) {
-    (void)ctx;
-    return jit_call_func(fidx, args);
-}
+static int64_t jit_call_slow(JitCtx *ctx, uint32_t fidx, const int64_t *args);
 
 static int64_t jit_do_native(uint32_t idx, const int64_t *args) {
     if (idx >= NAT_COUNT) return 0;
@@ -94,6 +88,11 @@ static void mov_r_imm64(Buf *b, int reg, uint64_t imm) {
     eb(b, (uint8_t)(0xB8 + (reg & 7)));
     e64(b, imm);
 }
+static void patch_rel32(Buf *b, size_t pos) {
+    int32_t rel = (int32_t)((int64_t)b->n - (int64_t)(pos + 4));
+    memcpy(b->b + pos, &rel, 4);
+}
+
 static void call_helper(Buf *b, void *fn) {
     mov_r_imm64(b, 11, (uint64_t)(uintptr_t)fn);
     eb(b, 0x41); eb(b, 0xFF); eb(b, 0xD3);            /* call r11 */
@@ -272,7 +271,7 @@ static JitFn compile_func(uint32_t fidx) {
         uint8_t op = c[pc];
         if (op == OP_PUSHS && rd_u32(c + pc + 1) >= g_p->nconst) ok = 0;
         else if ((op == OP_GLOAD || op == OP_GSTORE) && rd_u32(c + pc + 1) >= g_p->nglob) ok = 0;
-        else if ((op == OP_LOAD || op == OP_STORE) && rd_u16(c + pc + 1) >= JVM_LOCALS) ok = 0;
+        else if ((op == OP_LOAD || op == OP_STORE) && (rd_u16(c + pc + 1) >= JVM_LOCALS || rd_u16(c + pc + 1) >= fn->nlocals)) ok = 0;
         else if (op == OP_CALL && rd_u32(c + pc + 1) >= g_p->nfunc) ok = 0;
         else if (op == OP_CALLN && rd_u32(c + pc + 1) >= NAT_COUNT) ok = 0;
         else if (op == OP_JMP || op == OP_JZ || op == OP_JNZ) {
@@ -284,6 +283,7 @@ static JitFn compile_func(uint32_t fidx) {
 
     /* pass 1b: verify stack depth is consistent and in bounds at every pc, so the
      * generated code (which omits per-instruction bounds checks) is memory-safe. */
+    int maxout_all = 0;
     {
         int *sp_in = (int *)malloc(((size_t)n + 1) * sizeof(int));
         uint32_t *queue = (uint32_t *)malloc(((size_t)n + 1) * sizeof(uint32_t));
@@ -350,6 +350,7 @@ static JitFn compile_func(uint32_t fidx) {
             }
         }
         if (ok && g_stmax) g_stmax[fidx] = maxout + 1;
+        maxout_all = maxout + 1;
         free(sp_in); free(queue);
     }
     if (!ok) { free(off); free(is_bound); return NULL; }
@@ -367,20 +368,35 @@ static JitFn compile_func(uint32_t fidx) {
     fx.n = 0;
     if (!fx.f) { munmap(mem, cap); free(off); free(is_bound); return NULL; }
 
-    /* prologue */
-    eb(&b, 0x55);                                   /* push rbp */
-    eb(&b, 0x48); eb(&b, 0x89); eb(&b, 0xE5);       /* mov rbp, rsp */
+    /* prologue: each JIT frame lives on the native stack (locals + value stack),
+     * so JIT-to-JIT calls are plain native calls with no C helper or heap frame. */
+    int nl = fn->nlocals;
+    if (nl > JVM_LOCALS) nl = JVM_LOCALS;
+    int stsz = maxout_all + 4;
+    if (stsz < 8) stsz = 8;
+    size_t frame_bytes = (size_t)nl * 8 + (size_t)stsz * 8;
+    size_t frame = ((frame_bytes + 15u) & ~(size_t)15u) + 8u; /* keep rsp 16-byte aligned after 4 pushes */
     eb(&b, 0x53);                                   /* push rbx */
     eb(&b, 0x41); eb(&b, 0x54);                     /* push r12 */
     eb(&b, 0x41); eb(&b, 0x55);                     /* push r13 */
     eb(&b, 0x41); eb(&b, 0x56);                     /* push r14 */
-    eb(&b, 0x41); eb(&b, 0x57);                     /* push r15 */
-    eb(&b, 0x48); eb(&b, 0x83); eb(&b, 0xEC); eb(&b, 0x08); /* sub rsp, 8 */
+    eb(&b, 0x48); eb(&b, 0x81); eb(&b, 0xEC); e32(&b, (uint32_t)frame); /* sub rsp, frame */
     eb(&b, 0x49); eb(&b, 0x89); eb(&b, 0xFC);       /* mov r12, rdi */
+    eb(&b, 0x49); eb(&b, 0x89); eb(&b, 0xE6);       /* mov r14, rsp  (locals base) */
+    eb(&b, 0x4D); eb(&b, 0x8D); eb(&b, 0xAE); e32(&b, (uint32_t)(nl * 8)); /* lea r13, [r14 + nl*8] (value stack) */
+    /* depth guard: if (ctx->depth >= JVM_MAX_DEPTH) trap; ctx->depth++ */
+    eb(&b, 0x49); eb(&b, 0x8B); eb(&b, 0x44); eb(&b, 0x24); eb(&b, (int)(int8_t)offsetof(JitCtx, depth)); /* mov rax, [r12+depth] */
+    eb(&b, 0x48); eb(&b, 0x3D); e32(&b, JVM_MAX_DEPTH);  /* cmp rax, JVM_MAX_DEPTH */
+    eb(&b, 0x72); size_t okj = b.n; eb(&b, 0);      /* jb ok */
+    mov_r_imm64(&b, 7, (uint64_t)(uintptr_t)"stack overflow (recursion too deep)");
+    call_helper(&b, (void *)cyanrt_trap);
+    b.b[okj] = (uint8_t)(b.n - (okj + 1));
+    eb(&b, 0x48); eb(&b, 0xFF); eb(&b, 0xC0);       /* inc rax */
+    eb(&b, 0x49); eb(&b, 0x89); eb(&b, 0x44); eb(&b, 0x24); eb(&b, (int)(int8_t)offsetof(JitCtx, depth)); /* mov [r12+depth], rax */
     eb(&b, 0x31); eb(&b, 0xDB);                     /* xor ebx, ebx */
-    load_ctx(&b, 13, (int)offsetof(JitCtx, st));       /* mov r13, [r12+8] */
-    /* r13 needs REX.B: load_ctx uses REX.B=1 -> reg 13 -> r13: correct */
-    load_ctx(&b, 14, (int)offsetof(JitCtx, locals));   /* mov r14, [r12+0] */
+    /* clear locals (slots that are not parameters stay zero) */
+    eb(&b, 0x31); eb(&b, 0xC0);                     /* xor eax, eax */
+    for (int i = 0; i < nl; i++) store_locals(&b, 0, i * 8);
     /* copy params from rsi (skip if NULL) */
     int np = fn->nparams;
     if (np > JVM_LOCALS) np = JVM_LOCALS;
@@ -389,16 +405,13 @@ static JitFn compile_func(uint32_t fidx) {
         jcc_rel32(&b, 0x84);                        /* jz past copy */
         size_t jzpos = b.n - 4;
         for (int i = 0; i < np; i++) {
-            /* mov rax, [rsi + 8*i] */
             rex(&b, 1, 0, 0, 0); eb(&b, 0x8B);
-            eb(&b, 0x86); e32(&b, (uint32_t)(i * 8));
-            /* mov [r14 + 8*i], rax */
-            store_locals(&b, 0, i * 8);
+            eb(&b, 0x86); e32(&b, (uint32_t)(i * 8)); /* mov rax, [rsi+8*i] */
+            store_locals(&b, 0, i * 8);              /* mov [r14+8*i], rax */
         }
         int32_t rel = (int32_t)(b.n - (jzpos + 4));
         memcpy(b.b + jzpos, &rel, 4);
     }
-    /* r14 is loaded with locals pointer: but store_locals uses REX.B=1 which encodes r14. ok */
 
     /* pass 2: emit */
     for (pc = 0; pc < n; ) {
@@ -540,10 +553,21 @@ static JitFn compile_func(uint32_t fidx) {
         case OP_CALL: {
             uint32_t fi = rd_u32(c + pc + 1);
             uint32_t ac = g_p->funcs[fi].nparams;
-            eb(&b, 0x4C); eb(&b, 0x89); eb(&b, 0xE7); /* mov rdi, r12 */
-            eb(&b, 0xBE); e32(&b, fi);               /* mov esi, fi */
-            lea_st(&b, 2, -(int32_t)(ac * 8));       /* lea rdx, [st + rbx*8 - ac*8] */
-            call_helper(&b, (void *)jit_do_call);
+            /* fast path: indirect native call through ctx->cache[fi] */
+            load_ctx(&b, 0, (int)offsetof(JitCtx, cache)); /* rax = cache */
+            eb(&b, 0x4C); eb(&b, 0x8B); eb(&b, 0x98); e32(&b, fi * 8); /* mov r11, [rax+fi*8] */
+            eb(&b, 0x4D); eb(&b, 0x85); eb(&b, 0xDB);     /* test r11, r11 */
+            jcc_rel32(&b, 0x84); size_t slow = b.n - 4; /* jz slow */
+            eb(&b, 0x4C); eb(&b, 0x89); eb(&b, 0xE7);     /* mov rdi, r12 (ctx) */
+            lea_st(&b, 6, -(int32_t)(ac * 8));            /* lea rsi, [st + rbx*8 - ac*8] */
+            eb(&b, 0x41); eb(&b, 0xFF); eb(&b, 0xD3);     /* call r11 */
+            jmp_rel32(&b); size_t done = b.n - 4;         /* jmp done */
+            patch_rel32(&b, slow);
+            eb(&b, 0x4C); eb(&b, 0x89); eb(&b, 0xE7);     /* mov rdi, r12 (ctx) */
+            eb(&b, 0xBE); e32(&b, fi);                    /* mov esi, fi */
+            lea_st(&b, 2, -(int32_t)(ac * 8));            /* lea rdx, [st + rbx*8 - ac*8] */
+            call_helper(&b, (void *)jit_call_slow);
+            patch_rel32(&b, done);
             sub_rbx_imm(&b, ac);
             st_store(&b, 0, 0); inc_rbx(&b);
             break;
@@ -556,6 +580,7 @@ static JitFn compile_func(uint32_t fidx) {
             call_helper(&b, (void *)jit_do_native);
             sub_rbx_imm(&b, ac);
             st_store(&b, 0, 0); inc_rbx(&b);
+            call_helper(&b, (void *)cyanrt_gc_poll); /* result already stored; ABI preserves rbx/r12-r14 */
             break;
         }
         case OP_RET: {
@@ -583,6 +608,7 @@ static JitFn compile_func(uint32_t fidx) {
             st_load(&b, 7, -8);
             call_helper(&b, (void *)rt_newarr);
             st_store(&b, 0, -8);
+            call_helper(&b, (void *)cyanrt_gc_poll);
             break;
         case OP_ALOAD: {
             st_load(&b, 7, -16);  /* arr */
@@ -640,13 +666,12 @@ static JitFn compile_func(uint32_t fidx) {
     eb(&b, 0x31); eb(&b, 0xC0);                      /* xor eax, eax */
     /* epilogue */
     size_t epi = b.n;
-    eb(&b, 0x48); eb(&b, 0x83); eb(&b, 0xC4); eb(&b, 0x08); /* add rsp, 8 */
-    eb(&b, 0x41); eb(&b, 0x5F);                      /* pop r15 */
+    eb(&b, 0x49); eb(&b, 0xFF); eb(&b, 0x4C); eb(&b, 0x24); eb(&b, (int)(int8_t)offsetof(JitCtx, depth)); /* dec qword [r12+depth] */
+    eb(&b, 0x48); eb(&b, 0x81); eb(&b, 0xC4); e32(&b, (uint32_t)frame); /* add rsp, frame */
     eb(&b, 0x41); eb(&b, 0x5E);                      /* pop r14 */
     eb(&b, 0x41); eb(&b, 0x5D);                      /* pop r13 */
     eb(&b, 0x41); eb(&b, 0x5C);                      /* pop r12 */
     eb(&b, 0x5B);                                    /* pop rbx */
-    eb(&b, 0x5D);                                    /* pop rbp */
     eb(&b, 0xC3);                                    /* ret */
 
     /* resolve fixups */
@@ -680,62 +705,18 @@ static JitFn get_fn(uint32_t fidx) {
     return f;
 }
 
-/* Frames are heap-allocated per recursion depth: keeping them on the C stack
- * would overflow long before JVM_MAX_DEPTH is reached. Each depth's value
- * stack is sized from the verifier's max-stack analysis of the callee, so
- * deep expressions never hit a fixed cap. */
-typedef struct {
-    int64_t *locals;
-    int64_t *st;
-    int cap;
-} JitFrame;
-static JitFrame *g_jit_frames = NULL;
-
-static int64_t jit_call_func(uint32_t fidx, const int64_t *args) {
-    if (fidx >= g_p->nfunc) { fprintf(stderr, "cyanvm: bad function index %u\n", fidx); return 0; }
-    if (g_depth >= JVM_MAX_DEPTH) cyanrt_trap("stack overflow (recursion too deep)");
-    JitFn f = get_fn(fidx);
+static int64_t jit_call_slow(JitCtx *ctx, uint32_t fidx, const int64_t *args) {
+    if (!g_p || fidx >= g_p->nfunc) { fprintf(stderr, "cyanvm: bad function index %u\n", fidx); return 0; }
+    JitFn f = ctx->cache[fidx];
     if (!f) {
-        if (g_interp) return g_interp(fidx, args);
-        return 0;
+        f = get_fn(fidx);
+        if (!f) {
+            if (g_interp) return g_interp(fidx, args);
+            return 0;
+        }
+        ctx->cache[fidx] = f;
     }
-    if (!g_jit_frames) {
-        g_jit_frames = (JitFrame *)calloc(JVM_MAX_DEPTH, sizeof(JitFrame));
-        if (!g_jit_frames) { fprintf(stderr, "cyanvm: out of memory\n"); _exit(127); }
-    }
-    g_depth++;
-    JitFrame *fr = &g_jit_frames[g_depth - 1];
-    if (!fr->locals) {
-        fr->locals = (int64_t *)calloc(JVM_LOCALS, sizeof(int64_t));
-        if (!fr->locals) { fprintf(stderr, "cyanvm: out of memory\n"); _exit(127); }
-    }
-    int need = (g_stmax && fidx < g_p->nfunc) ? g_stmax[fidx] : 8;
-    if (need < 8) need = 8;
-    if (need > fr->cap) {
-        int64_t *ns = (int64_t *)realloc(fr->st, (size_t)need * sizeof(int64_t));
-        if (!ns) { fprintf(stderr, "cyanvm: out of memory\n"); _exit(127); }
-        fr->st = ns;
-        fr->cap = need;
-    }
-    int64_t *locals = fr->locals;
-    int64_t *st = fr->st;
-    /* Only the slots the function actually declares need clearing (the rest
-     * are unreachable); the value stack is write-before-read by construction. */
-    int nl = g_p->funcs[fidx].nlocals;
-    if (nl > JVM_LOCALS) nl = JVM_LOCALS;
-    memset(locals, 0, sizeof(int64_t) * (size_t)nl);
-    JitCtx ctx;
-    ctx.locals = locals;
-    ctx.st = st;
-    ctx.globals = NULL; /* filled below */
-    ctx.consts = g_p->consts;
-    ctx.sp = 0;
-    /* globals pointer is stored just after entry: pass via static */
-    extern int64_t *jit_globals_ptr;
-    ctx.globals = jit_globals_ptr;
-    int64_t r = f(&ctx, args);
-    g_depth--;
-    return r;
+    return f(ctx, args);
 }
 
 int64_t *jit_globals_ptr;
@@ -753,7 +734,14 @@ int jit_run(CybProgram *p, int64_t *globals, uint32_t entry, int64_t *out) {
     g_state = (uint8_t *)calloc(p->nfunc, 1);
     g_stmax = (int *)calloc(p->nfunc, sizeof(int));
     if (!g_cache || !g_state || !g_stmax) { free(g_cache); free(g_state); free(g_stmax); return 0; }
-    int64_t r = jit_call_func(entry, NULL);
+    JitFn f = get_fn(entry);
+    if (!f) { free(g_cache); free(g_state); free(g_stmax); g_cache = NULL; g_state = NULL; g_stmax = NULL; return 0; }
+    JitCtx ctx;
+    ctx.globals = globals;
+    ctx.consts = p->consts;
+    ctx.depth = 0;
+    ctx.cache = g_cache;
+    int64_t r = f(&ctx, NULL);
     if (out) *out = r;
     return 1;
 }

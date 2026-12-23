@@ -537,6 +537,7 @@ static const Builtin builtins[] = {
     { "str_copy",   NAT_STR_COPY,   1, TY_STR,  {TY_STR} },
     { "eof",        NAT_EOF,        0, TY_INT,  {0} },
     { "file_exists",NAT_FILE_EXISTS,1, TY_INT,  {TY_STR} },
+    { "gc",         NAT_GC,         0, TY_INT,  {0} },
     { NULL, 0, 0, 0, {0} }
 };
 

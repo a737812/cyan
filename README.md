@@ -27,6 +27,8 @@ Hello, Cyan!
   不会截断为 32 位；`const` 强制只读
 - **完整的数据模型**：`int`（64 位）、`string`（共享可变缓冲区，`+=` 原地追加摊还 O(1)、`+` 新建、`str_copy` 独立副本）、
   `strings`（字符串数组）、`int a[N]`、`bool`、`const`（强制只读），全局变量与数组，C 风格数组形参 `int a[]`
+- **自动内存回收**：字符串与数组由保守 mark/sweep GC 自动回收（安全点检查 + 自适应阈值），
+  也可显式调用 `gc()` 立即回收
 - **现代控制流**：`if/else`、`while`、`for`、`do..while`、`switch/case/default`（含贯穿与 `break`/`continue`）、
   三元 `?:`、`break`/`continue`、递归
 - **表达式**：全部 C 优先级算术/位运算/比较/逻辑运算（`&&` `||` 短路）、复合赋值
@@ -117,14 +119,17 @@ int main() {
 ## 性能基准
 
 `benchmarks/` 下提供 `fib`、`loop`、`array`、`str` 四个基准，`bash benchmarks/run.sh` 会在
-解释器 / JIT / AOT 三个后端上分别计时。当前 x86_64 实测（注：AOT 默认 `-O3`，JIT 内联除模与数组快路径）：
+解释器 / JIT / AOT 三个后端上分别计时。当前 x86_64 实测（注：AOT 默认 `-O3`，JIT 原生栈帧直接调用）：
 
 | benchmark | 解释器 | JIT | AOT |
 |---|---:|---:|---:|
-| `fib(32)` | 0.128 s | 0.153 s | 0.010 s |
-| 20M 次 `i % 7` 循环 | 0.465 s | 0.096 s | 0.016 s |
-| 10M 次数组读取 | 0.240 s | 0.045 s | 0.015 s |
+| `fib(32)` | 0.158 s | 0.024 s | 0.010 s |
+| 20M 次 `i % 7` 循环 | 0.548 s | 0.095 s | 0.015 s |
+| 10M 次数组读取 | 0.290 s | 0.045 s | 0.015 s |
 | 200k 次 `+=` 拼接 | 0.007 s | 0.003 s | 0.002 s |
+
+JIT 递归/调用已不再有堆帧与 C helper 开销：JIT 到 JIT 调用是原生 `call`/`blr`，
+`fib(32)` 相对解释器约 6.5×，与 AOT 的剩余差距主要来自逐条字节码翻译的指令开销。
 
 详细说明见 [benchmarks/RESULTS.md](benchmarks/RESULTS.md)。
 
