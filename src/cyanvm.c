@@ -26,6 +26,15 @@ static int g_depth = 0;
     } \
 } while (0)
 #define VM_GC_POP() do { if (cyanrt_gc_nregions > 0) cyanrt_gc_nregions--; } while (0)
+/* Reset the length of the top region (this frame's value stack) to the number
+ * of live slots, so dead slots left behind by earlier pushes are not scanned
+ * as roots and do not keep otherwise-dead objects alive. */
+#define VM_GC_SYNC(p, n) do { \
+    if (cyanrt_gc_nregions > 0) { \
+        cyanrt_gc_regions[cyanrt_gc_nregions - 1] = (const int64_t *)(p); \
+        cyanrt_gc_region_n[cyanrt_gc_nregions - 1] = (unsigned long)(n); \
+    } \
+} while (0)
 
 
 /* argument count per native index 0..31 */
@@ -77,8 +86,10 @@ static int vm_reserve(int64_t **stp, int *cap, int need) {
     *stp = ns;
     *cap = nc;
     if (cyanrt_gc_nregions > 0) {
+        /* keep the live-slot extent (set by VM_GC_SYNC); only repoint the base */
         cyanrt_gc_regions[cyanrt_gc_nregions - 1] = ns;
-        cyanrt_gc_region_n[cyanrt_gc_nregions - 1] = (unsigned long)nc;
+        if (cyanrt_gc_region_n[cyanrt_gc_nregions - 1] > (unsigned long)nc)
+            cyanrt_gc_region_n[cyanrt_gc_nregions - 1] = (unsigned long)nc;
     }
     return 1;
 }
@@ -88,6 +99,8 @@ static int64_t vm_call(uint32_t fidx, const int64_t *args) {
     if (g_depth >= VM_MAX_DEPTH) cyanrt_trap("stack overflow (recursion too deep)");
     g_depth++;
     CybFunc *fn = &g_prog.funcs[fidx];
+    cyanrt_trap_func = fn->name;
+    cyanrt_trap_pc = -1;
     VmFrame *fr = vm_frame();
     int64_t *locals = fr->locals;
     int64_t *st = fr->st;
@@ -102,10 +115,11 @@ static int64_t vm_call(uint32_t fidx, const int64_t *args) {
     if (nl < np) nl = np;
     for (i = 0; i < np; i++) locals[i] = args ? args[i] : 0;
     for (i = np; i < nl; i++) locals[i] = 0;
-    /* GC roots: this frame's locals and its (possibly empty) value stack.
-     * vm_reserve() refreshes the top region whenever it reallocs the stack. */
-    VM_GC_PUSH(locals, VM_LOCALS);
-    VM_GC_PUSH(st, stcap);
+    /* GC roots: this frame's live locals and (initially empty) value stack.
+     * Only the first nl locals and the first sp stack slots are scanned; the
+     * extent is refreshed by VM_GC_SYNC() before any call / GC safepoint. */
+    VM_GC_PUSH(locals, (unsigned long)nl);
+    VM_GC_PUSH(st, 0);
 
     while (pc < n) {
         uint8_t op = c[pc++];
@@ -162,12 +176,14 @@ static int64_t vm_call(uint32_t fidx, const int64_t *args) {
         case OP_DIV: if (sp < 2) goto bad; {
             int64_t b = st[--sp];
             int64_t a = st[sp - 1];
+            cyanrt_trap_pc = (long)pc - 1;
             if (b == 0) cyanrt_trap("division by zero");
             st[sp - 1] = (b == -1) ? (int64_t)(-(uint64_t)a) : a / b;
         } break;
         case OP_MOD: if (sp < 2) goto bad; {
             int64_t b = st[--sp];
             int64_t a = st[sp - 1];
+            cyanrt_trap_pc = (long)pc - 1;
             if (b == 0) cyanrt_trap("modulo by zero");
             st[sp - 1] = (b == -1) ? 0 : a % b;
         } break;
@@ -221,6 +237,8 @@ static int64_t vm_call(uint32_t fidx, const int64_t *args) {
             if (fi >= g_prog.nfunc) goto bad;
             int ac = g_prog.funcs[fi].nparams;
             if (sp < ac) goto bad;
+            cyanrt_trap_pc = (long)pc - 1;
+            VM_GC_SYNC(st, sp);
             int64_t r = vm_call(fi, &st[sp - ac]);
             sp -= ac;
             if (!vm_reserve(&st, &stcap, sp + 1)) goto bad;
@@ -232,10 +250,13 @@ static int64_t vm_call(uint32_t fidx, const int64_t *args) {
             uint32_t ni = rd_u32(c + pc); pc += 4;
             if (ni >= NAT_COUNT || sp < cyanrt_argc[ni]) goto bad;
             int ac = cyanrt_argc[ni];
+            cyanrt_trap_pc = (long)pc - 1;
+            VM_GC_SYNC(st, sp);
             int64_t r = cyanrt_native((int)ni, &st[sp - ac], ac);
             sp -= ac;
             if (!vm_reserve(&st, &stcap, sp + 1)) goto bad;
             st[sp++] = r;
+            VM_GC_SYNC(st, sp);
             cyanrt_gc_poll();
             break;
         }
@@ -246,12 +267,15 @@ static int64_t vm_call(uint32_t fidx, const int64_t *args) {
             return sp > 0 ? st[--sp] : 0;
         case OP_NEWARR: {
             if (sp < 1) goto bad;
+            cyanrt_trap_pc = (long)pc - 1;
             st[sp - 1] = (int64_t)(intptr_t)rt_newarr(st[sp - 1]);
+            VM_GC_SYNC(st, sp);
             cyanrt_gc_poll();
             break;
         }
         case OP_ALOAD: {
             if (sp < 2) goto bad;
+            cyanrt_trap_pc = (long)pc - 1;
             int64_t idx = st[--sp];
             int64_t arr = st[--sp];
             st[sp++] = rt_arr_get((const int64_t *)(intptr_t)arr, idx);
@@ -259,6 +283,7 @@ static int64_t vm_call(uint32_t fidx, const int64_t *args) {
         }
         case OP_ASTORE: {
             if (sp < 3) goto bad;
+            cyanrt_trap_pc = (long)pc - 1;
             int64_t v = st[--sp];
             int64_t idx = st[--sp];
             int64_t arr = st[--sp];

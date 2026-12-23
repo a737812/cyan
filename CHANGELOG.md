@@ -1,5 +1,40 @@
 # Changelog
 
+## v1.3.0
+
+正确性修复（静默算错类 P0）+ 诊断增强 + 小内建补充：
+
+### 静默算错修复（三后端一致）
+- **`s[i]` 对 `string` 标量不再读乱码**：`cyanc` 类型检查原先只区分 `strings` 与整数数组，
+  把 `string` 标量当整数数组发 `OP_ALOAD`。现在 `s[i]`（读/写/`++`）在编译期报错
+  `cannot index string variable 's' with [] (use char_at(s, i))`。
+- **字符串字面量只读**：字面量存放在常量池并被所有出现共享，原先 `s = "KEY"; s += "x"`
+  会原地改写常量池，导致全文所有 `"KEY"` 变成 `"KEYx"`。现在 `CStr` 增加 `ro` 标记，字面量
+  首次 `+=`/`str_append` 先复制为独立可变副本（copy-on-write），常量池不再被改写；
+  非字面量字符串的共享可变语义不变（`a = b; a += "x"` 仍同时改 `b`）。
+- **字符串字面量不再静默截断**：超 255 字节、内嵌 NUL（`\0` / `\x00`）、未知转义（如 `\q`）、
+  非法 `\x` 均改为编译期错误（`string literal too long` / `NUL byte in string literal` /
+  `unknown escape sequence` / `invalid \x escape`）；全局字符串初始化同样检查长度。
+- **`\xHH` 在字符串字面量里正确解码**（原先降级成 `x` + 两个十六进制字符）；
+  字符串新增 `\r`、`\'` 转义。
+
+### 运行时诊断
+- trap 消息带位置：`cyan: runtime error: <原因> (in <函数名>, pc <字节码偏移>)`。
+  解释器在除零/取模零/越界/负数组长度/调用处记录 `pc`，AOT 在生成代码中写入函数名与 `pc`，
+  JIT 在函数序言记录函数名（原生栈帧没有字节码 pc）。
+
+### 新增内建
+- `srand(seed)`（NAT 40，为 `rand()` 播种，同 seed 序列可复现）与 `time()`（NAT 41，Unix 秒级
+  时间戳）；`NAT_COUNT` 增至 42。
+
+### GC 精确根与测试
+- `cyanvm` 解释器的 GC 根区域按实际活跃范围登记（局部变量只扫前 `nlocals` 槽、求值栈只扫前 `sp`
+  槽，调用/`OP_CALLN`/`OP_NEWARR` 前 `VM_GC_SYNC` 刷新）；JIT 与 AOT 仍以机器栈/寄存器保守扫描为根。
+- 新增 `tests/cases/gc_stress.cy`（递归帧局部字符串/数组跨多轮自动 GC 存活），
+  `tests/cases/str_alias.cy` 扩展字面量只读断言；新增 `str_escapes` / `rand_seed` 用例与
+  `str_index` / `str_too_long` / `str_nul` / `bad_escape` / `main_params` 编译期错误用例（共 50 项测试通过）。
+- `int main(int argc)` 现在编译期报错 `main must not take parameters (use arg_count()/arg_get(i))`（原先会生成坏字节码）。
+
 ## v1.2.0
 
 内存管理 + JIT 调用性能更新：

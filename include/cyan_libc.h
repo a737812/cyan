@@ -54,6 +54,7 @@ extern void srand(unsigned int);
 
 #define RT_SEEK_END 2
 #define RT_SEEK_SET 0
+#define RT_CLOCK_REALTIME 0
 #define RT_CLOCK_MONOTONIC 1
 
 #endif

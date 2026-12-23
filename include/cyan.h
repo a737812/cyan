@@ -5,7 +5,7 @@
 
 #include <stdint.h>
 
-#define CYAN_VERSION "1.2.0"
+#define CYAN_VERSION "1.3.0"
 
 /* Maximum nesting depth accepted by the compiler for a single expression
  * (parentheses, ternary branches, unary operators). Keeps cyanc's recursive

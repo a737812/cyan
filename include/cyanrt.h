@@ -48,7 +48,9 @@ enum {
     NAT_EOF = 37,         /* eof()                    -> int (last read_line hit EOF) */
     NAT_FILE_EXISTS = 38, /* file_exists(path)        -> int */
     NAT_GC = 39,          /* gc()                     -> int (freed object count) */
-    NAT_COUNT = 40
+    NAT_SRAND = 40,       /* srand(seed)              -> 0 (seed rand()) */
+    NAT_TIME = 41,        /* time()                   -> int (unix epoch seconds) */
+    NAT_COUNT = 42
 };
 
 /* Arity of each native, indexed by NAT_*. */
@@ -72,6 +74,10 @@ int64_t rt_str_eq(int64_t a, int64_t b);
  * exits with status 70.  Used for division/modulo by zero, out-of-range
  * array access and recursion overflow — identically on all backends. */
 void cyanrt_trap(const char *msg);
+/* Optional trap location (function name / bytecode pc), set by the VM, JIT
+ * and AOT backends; included in the runtime error message when non-NULL. */
+extern const char *cyanrt_trap_func;
+extern long cyanrt_trap_pc;
 
 /* Unified native dispatcher (argv[0] = "cyan") */
 int64_t cyanrt_native(int idx, const int64_t *args, int argc);

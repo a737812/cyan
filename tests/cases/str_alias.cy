@@ -11,5 +11,11 @@ int main() {
     d += d;
     print(d);
     print(str_append("??", "!"));
+    print("??");          /* the literal itself must stay untouched */
+    string k = "KEY";
+    k += "-mut";
+    k += "-2";
+    print("KEY");         /* untouched ... */
+    print(k);             /* ... and the variable is mutable after the first copy */
     return 0;
 }

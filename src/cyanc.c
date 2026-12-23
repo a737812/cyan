@@ -366,12 +366,26 @@ static void tokenize(const char *src) {
                     char e = src[i++];
                     if (e == 'n') ch = '\n';
                     else if (e == 't') ch = '\t';
-                    else if (e == '0') ch = 0;
+                    else if (e == 'r') ch = '\r';
                     else if (e == '\\') ch = '\\';
                     else if (e == '"') ch = '"';
-                    else ch = e;
+                    else if (e == '\'') ch = '\'';
+                    else if (e == 'x') {
+                        if (!isxdigit((unsigned char)src[i]) || !isxdigit((unsigned char)src[i + 1]))
+                            die(ln, "invalid \\x escape in string literal (expected two hex digits)");
+                        int hv = 0;
+                        for (int hk = 0; hk < 2; hk++) {
+                            char h = src[i++];
+                            hv = hv * 16 + ((h >= '0' && h <= '9') ? h - '0' : ((h | 32) - 'a' + 10));
+                        }
+                        ch = (char)hv;
+                    }
+                    else if (e == '0') die(ln, "NUL byte in string literal is not supported (use chr(0))");
+                    else die(ln, "unknown escape sequence '\\%c' in string literal", e);
                 }
-                if (n < 255) buf[n++] = ch;
+                if (ch == 0) die(ln, "NUL byte in string literal is not supported (use chr(0))");
+                if (n >= 255) die(ln, "string literal too long (max 255 bytes)");
+                buf[n++] = ch;
             }
             if (src[i] != '"') die(ln, "unterminated string");
             i++;
@@ -526,6 +540,8 @@ static const Builtin builtins[] = {
     { "gcd",        NAT_GCD,        2, TY_INT,  {TY_INT, TY_INT} },
     { "time_ms",    NAT_TIME_MS,    0, TY_INT,  {0} },
     { "rand",       NAT_RAND,       0, TY_INT,  {0} },
+    { "srand",      NAT_SRAND,      1, TY_INT,  {TY_INT} },
+    { "time",       NAT_TIME,       0, TY_INT,  {0} },
     { "sleep_ms",   NAT_SLEEP_MS,   1, TY_INT,  {TY_INT} },
     { "exit",       NAT_EXIT,       1, TY_INT,  {TY_INT} },
     { "file_read",  NAT_FILE_READ,  1, TY_STR,  {TY_STR} },
@@ -714,10 +730,16 @@ static int parse_primary(int *t) {
             next();
             int elem = TY_INT;
             int li = find_local(name);
-            if (li >= 0) { emit1(OP_LOAD); emit16((uint16_t)locals[li].slot); if (locals[li].type == TY_SARR) elem = TY_STR; }
+            if (li >= 0) {
+                if (locals[li].type == TY_STR)
+                    die(tk->line, "cannot index string variable '%s' with [] (use char_at(%s, i))", name, name);
+                emit1(OP_LOAD); emit16((uint16_t)locals[li].slot); if (locals[li].type == TY_SARR) elem = TY_STR;
+            }
             else {
                 int gi = find_global(name);
                 if (gi < 0) die(line, "undefined variable '%s'", name);
+                if (globals[gi].type == TY_STR)
+                    die(tk->line, "cannot index string variable '%s' with [] (use char_at(%s, i))", name, name);
                 emit1(OP_GLOAD); emit32((uint32_t)globals[gi].idx);
                 if (globals[gi].type == TY_SARR) elem = TY_STR;
             }
@@ -1010,6 +1032,8 @@ static int scan_matching(int open_pos) {
 static void emit_incdec(const char *nm, int dec, int line, int consume_postfix) {
     if (var_is_const(nm)) die(line, "cannot modify const variable '%s'", nm);
     if (is_p("[")) {
+        if (var_type_of(nm) == TY_STR)
+            die(line, "cannot index string variable '%s' with [] (use char_at(%s, i))", nm, nm);
         next();
         int it;
         if (parse_expr(&it) < 0) return;
@@ -1117,6 +1141,8 @@ static int try_parse_assign(void) {
         int ln = cur()->line;
         snprintf(nm, sizeof(nm), "%.63s", cur()->text);
         if (var_is_const(nm)) die(ln, "cannot modify const variable '%s'", nm);
+        if (var_type_of(nm) == TY_STR)
+            die(ln, "cannot index string variable '%s' with [] (use char_at(%s, i))", nm, nm);
         if (is_postfix) {
             int dec = nx->text[0] == '-';
             next(); /* ident; cur is now '[' */
@@ -1457,6 +1483,8 @@ static void parse_function(int rettype) {
         }
     }
     expect(")");
+    if (strcmp(name, "main") == 0 && nparams > 0)
+        die(line, "main must not take parameters (use arg_count()/arg_get(i))");
     funcs[fi].defined = 1;
     funcs[fi].nparams = nparams;
     funcs[fi].rettype = rettype;
@@ -1523,7 +1551,8 @@ static void parse_global(int ty) {
             }
         } else {
             if (cur()->kind != TK_STR) die(line, "global string initializer must be a literal");
-            snprintf(gi.sval, sizeof(gi.sval), "%.255s", cur()->text);
+            if (strlen(cur()->text) > 255) die(line, "global string initializer too long (max 255 bytes)");
+            memcpy(gi.sval, cur()->text, strlen(cur()->text) + 1);
             next();
         }
         if (nginits < 512) ginits[nginits++] = gi;

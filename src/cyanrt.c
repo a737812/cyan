@@ -21,6 +21,7 @@ typedef struct CStr {
     int64_t len;
     int64_t cap;
     char *data;
+    int64_t ro;     /* 1 for string literals: never mutated in place (copy-on-write on +=) */
 } CStr;
 
 static void gc_register_obj(void *ptr, int kind, rt_size_t bytes, int64_t len);
@@ -67,6 +68,8 @@ const unsigned char cyanrt_argc[NAT_COUNT] = {
     /* 37 EOF          */ 0,
     /* 38 FILE_EXISTS  */ 1,
     /* 39 GC           */ 0,
+    /* 40 SRAND        */ 1,
+    /* 41 TIME         */ 0,
 };
 
 void cyanrt_init(int argc, char **argv) {
@@ -89,9 +92,16 @@ static void *xmalloc(rt_size_t n) {
     return p;
 }
 
+const char *cyanrt_trap_func = 0;
+long cyanrt_trap_pc = -1;
 void cyanrt_trap(const char *msg) {
     fflush(stdout);
-    fprintf(stderr, "cyan: runtime error: %s\n", msg);
+    if (cyanrt_trap_func && cyanrt_trap_pc >= 0)
+        fprintf(stderr, "cyan: runtime error: %s (in %s, pc %ld)\n", msg, cyanrt_trap_func, cyanrt_trap_pc);
+    else if (cyanrt_trap_func)
+        fprintf(stderr, "cyan: runtime error: %s (in %s)\n", msg, cyanrt_trap_func);
+    else
+        fprintf(stderr, "cyan: runtime error: %s\n", msg);
     _exit(70);
 }
 
@@ -335,6 +345,7 @@ static int64_t cstr_alloc(int64_t len, int64_t cap) {
     if (cap < len + 1) cap = len + 1;
     s->len = len;
     s->cap = cap;
+    s->ro = 0;
     s->data = (char *)xmalloc((rt_size_t)cap);
     s->data[len] = 0;
     gc_register_str(s, cap);
@@ -357,7 +368,9 @@ static int64_t str_from_buf(const char *p, rt_size_t n) {
 }
 int64_t rt_str_from_literal(const char *cstr) {
     if (!cstr) cstr = "";
-    return str_from_buf(cstr, strlen(cstr));
+    int64_t h = str_from_buf(cstr, strlen(cstr));
+    S(h)->ro = 1;   /* literals live in the constant pool: shared between all uses */
+    return h;
 }
 int64_t rt_str_concat(int64_t a, int64_t b) {
     int64_t la = s_len(a), lb = s_len(b);
@@ -368,12 +381,19 @@ int64_t rt_str_concat(int64_t a, int64_t b) {
     r->data[la + lb] = 0;
     return h;
 }
-/* Append b to a IN PLACE and return a.  Aliases of a observe the change. */
+/* Append b to a IN PLACE and return a.  Aliases of a observe the change.
+ * A string literal is immutable: appending to a literal (or to an alias that
+ * still points at a literal) first makes a private mutable copy, so the
+ * constant pool is never modified by user code. */
 static int64_t str_append(int64_t a, int64_t b) {
     CStr *sa = S(a);
     if (!sa || !sa->data) {
         rt_size_t nb = (rt_size_t)s_len(b);
         return str_from_buf(sdata(b), nb);
+    }
+    if (sa->ro) {
+        int64_t nh = str_from_buf(sa->data, (rt_size_t)sa->len);
+        return str_append(nh, b);
     }
     if (sa == S(b)) {
         int64_t n = sa->len;
@@ -587,6 +607,14 @@ int64_t cyanrt_native(int idx, const int64_t *a, int argc) {
     }
     case NAT_RAND:
         return (int64_t)(rand() & 0x7fff);
+    case NAT_SRAND:
+        srand((unsigned int)(a[0] & 0xffffffff));
+        return 0;
+    case NAT_TIME: {
+        struct rt_timespec ts;
+        clock_gettime(RT_CLOCK_REALTIME, &ts);
+        return (int64_t)ts.tv_sec;
+    }
     case NAT_SLEEP_MS:
         if (a[0] > 0) usleep((unsigned int)(a[0] * 1000));
         return 0;

@@ -332,6 +332,10 @@ static JitFn compile_func(uint32_t fidx) {
     mov_reg(&b, 19, 0);
     add_imm(&b, 22, 31, 48);                  /* locals base */
     add_imm(&b, 21, 22, (uint32_t)(nl * 8));  /* value stack base */
+    /* record the current function name for trap messages */
+    mov_imm64(&b, 2, (uint64_t)(uintptr_t)&cyanrt_trap_func);
+    mov_imm64(&b, 3, (uint64_t)(uintptr_t)fn->name);
+    str_imm(&b, 3, 2, 0);
     /* depth guard */
     ldr_imm(&b, 2, 19, 32);                   /* x2 = ctx->depth */
     mov_imm64(&b, 3, JVM_MAX_DEPTH);
@@ -615,7 +619,11 @@ static int64_t jit_call_slow(JitCtx *ctx, uint32_t fidx, const int64_t *args) {
     if (!f) {
         f = get_fn(fidx);
         if (!f) {
-            if (g_interp) return g_interp(fidx, args);
+            if (g_interp) {
+                int64_t ir = g_interp(fidx, args);
+                cyanrt_trap_func = 0; cyanrt_trap_pc = -1;
+                return ir;
+            }
             return 0;
         }
         ctx->cache[fidx] = f;
@@ -633,6 +641,7 @@ int jit_run(CybProgram *p, int64_t *globals, uint32_t entry, int64_t *out) {
     g_p = p;
     jit_globals_ptr = globals;
     g_depth = 0;
+    cyanrt_trap_func = 0; cyanrt_trap_pc = -1;
     g_cache = (JitFn *)calloc(p->nfunc, sizeof(JitFn));
     g_state = (uint8_t *)calloc(p->nfunc, 1);
     g_stmax = (int *)calloc(p->nfunc, sizeof(int));
