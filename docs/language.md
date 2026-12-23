@@ -144,7 +144,7 @@ int total(string names[], int n) { /* string a[] 形参是 strings 数组 */ }
 | `str_find(s, needle)` | int | 首次出现下标，未找到为 -1；空串返回 0 |
 | `str_upper(s)` / `str_lower(s)` | string | ASCII 大小写转换 |
 | `str_replace(s, from, to)` | string | 替换所有出现 |
-| `str_append(a, b)` | string | 原地把 `b` 追加到 `a` 并返回 `a`（`a += b` 的等价调用；摊还 O(1)） |
+| `str_append(a, b)` | string | 把 `b` 追加到 `a` 并返回结果（等价 `a += b`；摊还 O(1)）。当第一个实参是可变 `string` 变量时，编译器会把结果写回该变量（因此 `str_append(s, "x");` 作为语句也生效，即使 `s` 仍指向字面量）；否则返回新串 |
 | `str_copy(s)` | string | 返回一份独立副本（之后对原串的追加不影响副本） |
 | `str_trim(s)` | string | 去掉首尾空白 |
 | `str_split(s, sep)` | strings | 按分隔符切分（`sep` 为空串时按字符切分） |
@@ -188,7 +188,7 @@ int total(string names[], int n) { /* string a[] 形参是 strings 数组 */ }
   - 数组越界（读或写，含负下标）：`array index out of bounds`
   - 递归过深：`stack overflow (recursion too deep)`
   - 负长度新建数组、文件过大（> 256 MiB）等
-- 递归深度上限 2000 帧（含入口 `__init__`/`main` 两帧，即用户递归约 1997 层）。解释器帧在堆上按深度分配，
+- 递归深度上限 2000 帧（含入口 `__init__`/`main` 两帧，即用户函数最多嵌套 1998 层）。解释器帧在堆上按深度分配，
   JIT 帧直接放在原生栈上（带序言深度检查），AOT 程序按最坏帧大小自动下调上限，因此三个后端都是干净地 trap 而不会段错误。
 - 字符串是共享可变缓冲区，字符串与数组由运行时 **mark/sweep GC 自动回收**：
   在 `OP_NEWARR` / 函数调用返回等安全点检查分配压力（初始阈值 8 MiB，按存活量自适应），
@@ -201,7 +201,11 @@ int total(string names[], int n) { /* string a[] 形参是 strings 数组 */ }
 - 栈式求值：函数调用参数按从左到右压栈；最多 256 个局部槽位（含编译器临时槽）。
 - 表达式求值栈：解释器与 JIT 按函数的最大栈深（字节码验证器静态分析）在堆上按需分配，容量上限 65536 槽，
   远高于编译器允许的表达式嵌套上限（4096 层）。同一份表达式在解释器 / JIT / AOT 三后端都可运行或都被编译期拒绝。
-- 局部变量在同一函数内共享作用域（块不引入新的作用域；重复声明沿用第一个槽位）。
+- **块作用域**：`{ ... }` 与 `for` 语句引入新的词法作用域，内层可声明同名变量遮蔽外层（离开块后外层原值不变、内层变量不可见）；
+  函数参数与函数体最外层同域，同一作用域内重复定义局部变量是编译错误 `redefinition of local variable`。
+  重复定义全局变量同样报错 `redefinition of global variable`。
+- **函数签名类型检查**：调用用户函数时逐个实参检查类型（`int` / `string` / 数组），`return` 表达式按函数返回类型检查（`int` vs `string` 不符为编译错误；`strings` 返回值可接 `strings` 或数组句柄）。
+- 全局字符串数组 `string g[N];` 的元素是 `string`（与局部 `string a[N]` 行为一致）。
 
 ## 10. 编译器限制
 

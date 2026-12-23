@@ -1,5 +1,31 @@
 # Changelog
 
+## v1.5.0
+
+名字绑定与签名检查：修掉 3 条 P0（str_append 失效、函数签名的参数/返回类型不查、全局 string 数组当 int 数组）+ 词法块作用域。
+
+### 修复（P0）
+- **`str_append(v, x)` 语句形式不再静默失效**：v1.3.0 字面量 copy-on-write 之后，`str_append(s, "x")`
+  被丢弃返回值时 `s` 不变（循环 20 万次长度仍为 0）。现在编译器在第一个实参是可变 `string` 变量时，
+  把调用结果写回该变量（`DUP` + `STORE/GSTORE`），语义与 `s += x` 一致；非变量实参仍返回新串。
+- **函数实参 / 返回值类型检查**：`Func` 记录形参类型，调用点逐个实参校验（`type mismatch in argument N of 'f'`）；
+  `return` 按当前函数返回类型校验（`type mismatch in return`），字符串函数 `return;` 无值也报错。
+  此前 `int f(){ return "s"; }` 会把句柄当整数打印、`string f(){ return 5; }` 会段错误。
+- **全局 `string g[N]`**：类型记为 `strings`（元素为 `string`），不再被当成整数数组；
+  `g[i] = "x"`、`print_str(g[i])` 正常。重复定义全局变量报 `redefinition of global variable`。
+
+### 词法作用域
+- `{ ... }` 块与 `for` 语句引入词法作用域：内层同名变量遮蔽外层、离开块后外层原值不变；
+  同作用域重复定义局部变量（含与形参同名）报 `redefinition of local variable`。
+
+### 文档
+- 更新递归上限说明（2000 帧含 `__init__`/`main` 两帧，用户函数最多嵌套 1998 层）、
+  `str_append` 写回语义、块作用域与签名检查、全局字符串数组。
+
+### 测试
+- 新增 `tests/cases/scope.cy`（块遮蔽 / for 作用域 / 全局 string 数组）与 `tests/cases/str_append_stmt.cy`；
+  新增错误用例 `redef_local`、`redef_global`、`ret_type`、`arg_type`（共 58 项测试）。
+
 ## v1.4.0
 
 命令行工具档补全：源码行号诊断、字符串比较运算符、排序与目录/时间类内建。

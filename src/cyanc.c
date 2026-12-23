@@ -441,6 +441,7 @@ typedef struct {
     char name[64]; int nparams; int nlocals; int defined; int rettype;
     uint8_t *code; uint32_t len, cap;
     uint32_t *line_pc, *line_ln; int nlines, caplines;   /* CYB v2 source line table */
+    int ptypes[16];                                     /* declared parameter types */
 } Func;
 
 static Func *funcs; static int nfunc;
@@ -448,6 +449,7 @@ static Func *g_out = NULL;              /* where emit goes */
 static Global *globals; static int nglob;
 static Local locals[256]; static int nlocals;
 static int saw_main = -1;
+static int g_cur_ret = TY_INT;   /* return type of the function being parsed */
 
 static Func *out(void) { return g_out; }
 static void emit1(int b) {
@@ -570,8 +572,12 @@ static void parse_stmt(void);
 static void parse_block(void);
 static int parse_type(void);
 
+static int g_scope[256];        /* lexical scope depth of each local slot */
+static int g_scope_cur = 0;
 static int find_local(const char *name) {
-    for (int i = 0; i < nlocals; i++) if (strcmp(locals[i].name, name) == 0) return i;
+    /* innermost visible declaration first (shadowing) */
+    for (int i = nlocals - 1; i >= 0; i--)
+        if (g_scope[i] <= g_scope_cur && strcmp(locals[i].name, name) == 0) return i;
     return -1;
 }
 static int find_global(const char *name) {
@@ -579,12 +585,14 @@ static int find_global(const char *name) {
     return -1;
 }
 static int add_local(const char *name, int ty, int line) {
-    int li = find_local(name);
-    if (li >= 0) return locals[li].slot;
+    for (int i = 0; i < nlocals; i++)
+        if (g_scope[i] == g_scope_cur && strcmp(locals[i].name, name) == 0)
+            die(line, "redefinition of local variable '%s'", name);
     if (nlocals >= 250) die(line, "too many local variables");
     snprintf(locals[nlocals].name, sizeof(locals[nlocals].name), "%s", name);
     locals[nlocals].type = ty;
     locals[nlocals].slot = nlocals;
+    g_scope[nlocals] = g_scope_cur;
     return nlocals++;
 }
 
@@ -636,6 +644,7 @@ static int hidden_slot(const char *tag, int td) {
     snprintf(locals[nlocals].name, sizeof(locals[nlocals].name), "%s", nm);
     locals[nlocals].type = TY_INT;
     locals[nlocals].slot = nlocals;
+    g_scope[nlocals] = g_scope_cur;
     return nlocals++;
 }
 static int g_tmpdepth = 0;
@@ -700,6 +709,28 @@ static int parse_primary(int *t) {
                 expect(")");
                 emit1(OP_ALEN); *t = TY_INT; return 0;
             }
+            if (strcmp(name, "str_append") == 0) {
+                /* str_append(v, x) must update v itself: the runtime may return a
+                 * copy-on-write copy (when v still points at a string literal),
+                 * so store the result back into the variable when the first
+                 * argument is a mutable string variable. */
+                char lv[64]; lv[0] = 0;
+                if (cur()->kind == TK_IDENT && peek(1)->kind == TK_PUNCT && strcmp(peek(1)->text, ",") == 0) {
+                    int vt = var_type_of(cur()->text);
+                    if (vt == TY_STR && !var_is_const(cur()->text)) snprintf(lv, sizeof(lv), "%.63s", cur()->text);
+                }
+                int at;
+                if (parse_expr(&at) < 0) return -1;
+                if (at != TY_STR) die(line, "arg 1 of str_append must be string (got %s)", tyname(at));
+                expect(",");
+                int bt;
+                if (parse_expr(&bt) < 0) return -1;
+                if (bt != TY_STR) die(line, "arg 2 of str_append must be string (got %s)", tyname(bt));
+                expect(")");
+                emit1(OP_CALLN); emit32(NAT_STR_APPEND);
+                if (lv[0]) { emit1(OP_DUP); var_store(lv); }
+                *t = TY_STR; return 0;
+            }
             const Builtin *b = NULL;
             for (int i = 0; builtins[i].name; i++) if (strcmp(builtins[i].name, name) == 0) { b = &builtins[i]; break; }
             if (b) {
@@ -717,19 +748,31 @@ static int parse_primary(int *t) {
                 *t = b->ret; return 0;
             }
             int fi = func_idx(name);
-            int n = 0;
+            int n = 0, aty[16];
             if (!is_p(")")) {
                 for (;;) {
                     int at;
                     if (parse_expr(&at) < 0) return -1;
+                    if (n < 16) aty[n] = at;
                     n++;
                     if (is_p(",")) { next(); continue; }
                     break;
                 }
             }
             expect(")");
-            if (funcs[fi].defined && n != funcs[fi].nparams)
-                die(line, "function '%s' expects %d args, got %d", name, funcs[fi].nparams, n);
+            if (funcs[fi].defined) {
+                if (n != funcs[fi].nparams)
+                    die(line, "function '%s' expects %d args, got %d", name, funcs[fi].nparams, n);
+                for (int i = 0; i < n && i < 16; i++) {
+                    int want = funcs[fi].ptypes[i], got = aty[i];
+                    int okc = (want == TY_INT) ? (got == TY_INT) :
+                              (want == TY_STR) ? (got == TY_STR) :
+                              (want == TY_SARR) ? (got == TY_SARR || got == TY_INT) :
+                              (want == 0);
+                    if (!okc)
+                        die(line, "type mismatch in argument %d of '%s': expected %s, got %s", i + 1, name, tyname(want), tyname(got));
+                }
+            }
             emit1(OP_CALL); emit32((uint32_t)fi);
             *t = funcs[fi].rettype ? funcs[fi].rettype : TY_INT;
             return 0;
@@ -1270,6 +1313,8 @@ static void parse_stmt(void) {
         return;
     }
     if (is_kw("for")) {
+        int saved_fn = nlocals;
+        g_scope_cur++;
         next(); expect("(");
         if (is_kw("int") || is_kw("string") || is_kw("bool") || is_kw("strings") || is_kw("const")) parse_decl();
         else if (!is_p(";")) { if (!try_parse_assign()) { int t; parse_expr(&t); emit1(OP_POP); } expect(";"); }
@@ -1316,6 +1361,8 @@ static void parse_stmt(void) {
         for (int i = 0; i < lp->nbrk; i++) patch_here((uint32_t)lp->brk[i]);
         for (int i = 0; i < lp->ncont; i++) patch_to((uint32_t)lp->cont[i], step_pos);
         free(tmp.code);
+        g_scope_cur--;
+        nlocals = saved_fn;
         return;
     }
     if (is_kw("do")) {
@@ -1431,10 +1478,17 @@ static void parse_stmt(void) {
     if (is_kw("return")) {
         next();
         if (is_p(";")) {
+            if (g_cur_ret == TY_STR || g_cur_ret == TY_SARR) die(line, "missing return value in function returning %s", tyname(g_cur_ret));
             emit1(OP_PUSH); emit32(0);
         } else {
             int t;
             if (parse_expr(&t) < 0) return;
+            if (g_cur_ret != TY_VOID) {
+                int okc = (g_cur_ret == TY_INT) ? (t == TY_INT) :
+                          (g_cur_ret == TY_STR) ? (t == TY_STR) :
+                          (g_cur_ret == TY_SARR) ? (t == TY_SARR || t == TY_INT) : 0;
+                if (!okc) die(line, "type mismatch in return: expected %s, got %s", tyname(g_cur_ret), tyname(t));
+            }
         }
         expect(";");
         emit1(OP_RET);
@@ -1469,10 +1523,21 @@ static void parse_stmt(void) {
     }
 }
 
-static void parse_block(void) {
+/* Parse { ... } without creating a new scope (function body: shares the scope
+ * with its parameters). */
+static void parse_block_body(void) {
     expect("{");
     while (!is_p("}") && cur()->kind != TK_EOF) parse_stmt();
     expect("}");
+}
+/* A nested block introduces a lexical scope: declarations inside are not
+ * visible outside and may shadow outer names. */
+static void parse_block(void) {
+    int saved_n = nlocals;
+    g_scope_cur++;
+    parse_block_body();
+    g_scope_cur--;
+    nlocals = saved_n;
 }
 
 /* ---------------- top level ---------------- */
@@ -1486,6 +1551,7 @@ static void parse_function(int rettype) {
     if (funcs[fi].defined) die(line, "duplicate function '%s'", name);
     expect("(");
     nlocals = 0;
+    g_scope_cur = 0;
     int nparams = 0;
     if (!is_p(")")) {
         if (is_kw("void") && peek(1)->kind == TK_PUNCT && strcmp(peek(1)->text, ")") == 0) {
@@ -1510,6 +1576,7 @@ static void parse_function(int rettype) {
                 }
                 int slot = add_local(pn, ty, line);
                 if (slot != nparams) die(line, "internal param slot mismatch");
+                if (nparams < 16) funcs[fi].ptypes[nparams] = ty;
                 nparams++;
                 if (is_p(",")) { next(); continue; }
                 break;
@@ -1519,6 +1586,7 @@ static void parse_function(int rettype) {
     expect(")");
     if (strcmp(name, "main") == 0 && nparams > 0)
         die(line, "main must not take parameters (use arg_count()/arg_get(i))");
+    g_cur_ret = rettype;
     funcs[fi].defined = 1;
     funcs[fi].nparams = nparams;
     funcs[fi].rettype = rettype;
@@ -1526,13 +1594,14 @@ static void parse_function(int rettype) {
     funcs[fi].len = 0;
     funcs[fi].nlines = 0;
     if (!is_p("{")) die(cur()->line, "expected '{' for function body");
-    parse_block();
+    parse_block_body();
     /* implicit return 0 */
     emit1(OP_PUSH); emit32(0);
     emit1(OP_RET);
     funcs[fi].nlocals = nlocals;
     if (strcmp(name, "main") == 0) saw_main = fi;
     g_out = NULL;
+    g_cur_ret = TY_INT;
 }
 
 static void parse_global(int ty) {
@@ -1542,20 +1611,22 @@ static void parse_global(int ty) {
     strncpy(name, cur()->text, 63); name[63] = 0;
     next();
     if (is_p("(")) die(line, "global variable cannot be a function");
+    if (find_global(name) >= 0) die(line, "redefinition of global variable '%s'", name);
     if (is_p("[")) {
-        /* global array: int wmem[4096]; (int elements only) */
+        /* global array: int wmem[4096]; or string names[8]; */
         next();
         if (cur()->kind != TK_NUM) die(line, "expected array size");
         int alen = (int)cur()->val; next();
         expect("]");
+        int gty = (ty == TY_STR || ty == TY_SARR) ? TY_SARR : TY_INT;
         globals = (Global *)realloc(globals, sizeof(Global) * (size_t)(nglob + 1));
         snprintf(globals[nglob].name, sizeof(globals[nglob].name), "%s", name);
-        globals[nglob].type = TY_INT;
+        globals[nglob].type = gty;
         globals[nglob].idx = nglob;
         globals[nglob].is_const = g_type_const;
         int gidx = nglob++;
         GInit gi; memset(&gi, 0, sizeof(gi));
-        gi.gidx = gidx; gi.type = TY_INT; gi.alen = alen;
+        gi.gidx = gidx; gi.type = gty; gi.alen = alen;
         if (nginits < 512) ginits[nginits++] = gi;
         expect(";");
         return;
