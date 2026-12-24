@@ -1,5 +1,6 @@
 int main() {
-    double x = 1.5;
-    print(x + 1);
+    double a = 1.5;
+    int b = 2;
+    print(a + b);
     return 0;
 }

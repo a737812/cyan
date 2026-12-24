@@ -392,16 +392,22 @@ static void tokenize(const char *src) {
                         die(line, "integer literal out of range (max 9223372036854775807)");
                     v = v * 10 + d; i++;
                 }
+                int isfl = 0;
                 if (src[i] == '.' && isdigit((unsigned char)src[i + 1])) {
-                    i++;
+                    isfl = 1; i++;
                     while (isdigit((unsigned char)src[i])) i++;
-                    if (src[i] == 'e' || src[i] == 'E') {
-                        int j = i + 1;
-                        if (src[j] == '+' || src[j] == '-') j++;
-                        if (!isdigit((unsigned char)src[j])) die(line, "malformed floating-point exponent");
-                        i = j;
+                }
+                if (src[i] == 'e' || src[i] == 'E') {
+                    int j = i + 1;
+                    if (src[j] == '+' || src[j] == '-') j++;
+                    if (isdigit((unsigned char)src[j])) {
+                        isfl = 1; i = j;
                         while (isdigit((unsigned char)src[i])) i++;
+                    } else if (isfl) {
+                        die(line, "malformed floating-point exponent");
                     }
+                }
+                if (isfl) {
                     char fb[128];
                     int fl = i - s;
                     if (fl >= (int)sizeof(fb)) die(line, "floating-point literal too long");

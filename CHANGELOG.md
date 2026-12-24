@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.8.1
+
+- 词法：支持不带小数点的指数形式浮点字面量 `1e3`、`1E-2`（此前只有 `1.0e3` 能识别；`1.5e` 这类残缺写法仍报 `malformed floating-point exponent`）。
+- 测试：新增 `tests/cases/float.cy`（字面量/四则/比较/复合赋值/结构体字段/全局/指针）与 `double_array`、`double_cond`、`double_mix`、`double_mod` 四个错误用例。
+
 ## v1.8.0
 
 浮点 `double` 支持（"能写软件"档第二步）。不新增字节码指令，全部通过 CALLN 原生辅助实现，解释器 / JIT / AOT 自动一致。

@@ -1,5 +1,5 @@
 int main() {
-    double x = 2.0;
-    print_double(x % 2.0);
+    double a = 5.5;
+    print(a % 2.0);
     return 0;
 }

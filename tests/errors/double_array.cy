@@ -1,4 +1,4 @@
 int main() {
-    double a[3];
+    double xs[3];
     return 0;
 }
