@@ -1,5 +1,21 @@
 # Changelog
 
+## v1.9.0
+
+动态数组 `list`（"能写软件"档第三步）。
+
+### 语言
+- 新类型 **`list`**：可增长动态数组，元素为任意 64 位槽（int / double / string 句柄 / 结构体句柄）。
+  `list xs;` 声明即创建空表；`list xs = list_new();` 或 `list b = list_clone(a);` 亦可；可作全局变量（自动空表）、函数参数/返回值、结构体字段。
+- 下标：`xs[i]` 读（类型 int 槽；字符串元素用 `list_get_str(xs, i)`）；`xs[i] = v` 写（只支持 `=`，`+=`/`++` 报错并提示用 `list_set`）；越界 trap `list index out of bounds`；`arr_len(xs)` 等价 `list_len(xs)`。
+- 内建：`list_new`、`list_push`（返回新长度）、`list_pop`、`list_get`、`list_get_str`、`list_set`、`list_len`、`list_insert`、`list_remove`、`list_clear`、`list_reverse`、`list_sort`（shell sort，按有符号 64 位）、`list_contains`、`list_join(xs, sep)`、`list_clone`（浅拷贝）。
+- 不新增字节码指令；全部走 CALLN 原生辅助 64–78。
+
+### 运行时 / 字节码（CYB v5）
+- 表示：list 句柄指向 3 槽 GC 数组头 `[len, cap, data]`，`data` 是 `rt_newarr(cap)` 块；扩容时换新 data 块（旧块交 GC 回收），**句柄不变**。因为 `data` 是 GC 数组对象，收集器会顺着 `head[2] → data → 元素` 追踪 list 里的字符串/结构体，不会误回收。
+- `NAT_COUNT` 64 → 79；`CYB_VERSION` 升至 5。
+- 测试：新增 `tests/cases/list.cy`（三后端比对）、`tests/traps/list_oob.cy`、错误用例 `list_elem_assign`、`list_arg_type`。
+
 ## v1.8.1
 
 - 词法：支持不带小数点的指数形式浮点字面量 `1e3`、`1E-2`（此前只有 `1.0e3` 能识别；`1.5e` 这类残缺写法仍报 `malformed floating-point exponent`）。

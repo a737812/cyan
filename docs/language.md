@@ -7,7 +7,7 @@ Cyan 是静态类型、面向过程的编译型语言：源码（`.cy`）由 `cy
 ## 1. 词法
 
 - 标识符：`[A-Za-z_][A-Za-z0-9_]*`
-- 关键字：`int string strings void bool const if else while for do switch case default return break continue true false`
+- 关键字：`int string strings void bool const if else while for do switch case default return break continue true false double struct list`
 - 整数字面量：十进制、十六进制 `0x1F`（大小写均可）；表示范围为完整 64 位整数
   （十进制最大 `9223372036854775807`，十六进制最多 16 位并按 64 位补码解释，如 `0xFFFFFFFFFFFFFFFF` = `-1`）
 - 字符字面量：`'A'`、`'\n'`、`'\t'`、`'\r'`、`'\0'`、`'\\'`、`'\''`、`'\"'`、`'\xHH'`（值为字符码，即 `int`）
@@ -46,6 +46,7 @@ Cyan 是静态类型、面向过程的编译型语言：源码（`.cy`）由 `cy
 | `bool` | `int` 的别名；`true` = 1，`false` = 0 |
 | `string` | 共享、**可变**的堆字符串缓冲区句柄：`+=` 原地追加（摊还 O(1)），`+` 新建字符串，`==`/`!=` 按内容比较；赋值共享同一缓冲区，需要独立副本用 `str_copy(s)`。**字符串字面量是只读的**（常量池共享）：对字面量（或仍指向字面量的别名）首次 `+=` 会先复制为独立可变副本，字面量本身不会被改写。字符串标量不支持 `s[i]`（编译期报错），取字节用 `char_at(s, i)` |
 | `strings` | 字符串数组（由 `str_split` 返回，`a[i]` 的类型是 `string`） |
+| `list` | **动态数组**（可增长，元素是任意 64 位槽，可存 int / double / string 句柄 / 结构体句柄）。`list xs;` 声明即创建空表；`xs[i]` 读元素（类型为 int 槽，字符串元素用 `list_get_str(xs, i)` 取回 `string`），`xs[i] = v` 赋值（只支持 `=`，复合赋值请用 `list_set`）。增长自动扩容（摊还 O(1) 均摊），句柄在扩容后保持有效；元素由 GC 追踪。`arr_len(xs)` 等价 `list_len(xs)` |
 | `int name[N]` | 局部/全局整数数组，长度 `N` 为编译期常量；`arr_len(a)` 取长度；下标越界（读或写）触发 runtime trap（见 §9） |
 | `string name[N]` | 局部字符串数组（类型记为 `strings`，`a[i]` 为 `string`） |
 | `struct Name { type field; ... };` | 扁平结构体（顶层声明，最多 32 个字段）：字段类型可为 `int` / `string` / 指针；`Name x;` 自动构造（字段清零）；字段不支持嵌套结构体（可存指向结构体的指针）。结构体作为句柄按值传递/返回 |
@@ -142,6 +143,18 @@ int total(string names[], int n) { /* string a[] 形参是 strings 数组 */ }
 |---|---|---|
 | `print_int(x)` / `print_str(s)` / `print_double(x)` | int | 打印整数/字符串/浮点（`%.15g`）并换行（返回 0） |
 | `to_double(i)` | double | 整数转浮点 |
+| `list_new()` | list | 新建空 list（等价于 `list xs;`） |
+| `list_push(xs, v)` | int | 追加元素，返回新长度 |
+| `list_pop(xs)` | int | 弹出末尾元素（空表 trap） |
+| `list_get(xs, i)` / `list_get_str(xs, i)` | int / string | 读第 i 个元素（越界 trap）；字符串元素用 `list_get_str` |
+| `list_set(xs, i, v)` | int | 写第 i 个元素（越界 trap） |
+| `list_len(xs)` | int | 元素个数 |
+| `list_insert(xs, i, v)` | int | 在 i 处插入（0..len），返回新长度 |
+| `list_remove(xs, i)` | int | 删除第 i 个并返回它 |
+| `list_clear(xs)` / `list_reverse(xs)` / `list_sort(xs)` | int | 清空 / 反转 / 升序排序（按有符号 64 位比较） |
+| `list_contains(xs, v)` | int | 是否包含（按原始槽值比较，0/1） |
+| `list_join(xs, sep)` | string | 把字符串元素用 sep 连接 |
+| `list_clone(xs)` | list | 浅拷贝 |
 | `double_to_int(x)` | int | 浮点向零截断为整数 |
 | `puts(s)` | int | 打印字符串，不换行 |
 | `read_line()` | string | 从标准输入读一行（去掉行尾换行；EOF 返回空串并置 `eof()` 为 1） |

@@ -15,7 +15,7 @@ static Tok *toks; static int ntok, tpos;
 
 static const char *keywords[] = { "int", "string", "void", "if", "else", "while", "for",
     "return", "break", "continue", "do", "switch", "case", "default",
-    "bool", "const", "strings", "true", "false", "struct", "double", NULL };
+    "bool", "const", "strings", "true", "false", "struct", "double", "list", NULL };
 
 static const char *g_srcname = "<input>";
 typedef struct { const char *file; int lineno; } LineMap;
@@ -525,7 +525,7 @@ static void expect(const char *s) {
 }
 
 /* ---------------- types & symbols ---------------- */
-enum { TY_INT = 1, TY_STR = 2, TY_VOID = 3, TY_SARR = 4, TY_FLOAT = 5 }; /* TY_SARR = array of strings */
+enum { TY_INT = 1, TY_STR = 2, TY_VOID = 3, TY_SARR = 4, TY_FLOAT = 5, TY_LIST = 6 }; /* TY_SARR = array of strings */
 #define TY_STRUCT_BASE 100    /* struct types: TY_STRUCT_BASE + struct index */
 #define TY_PTR_BASE 1000      /* pointer types: TY_PTR_BASE + pointee type */
 #define MAX_STRUCTS 32
@@ -692,6 +692,21 @@ static const Builtin builtins[] = {
     { "to_double",  NAT_TO_DOUBLE,  1, TY_FLOAT,{TY_INT} },
     { "double_to_int",NAT_DOUBLE_TO_INT,1,TY_INT,{TY_FLOAT} },
     { "cwd",        NAT_CWD,        0, TY_STR,  {0} },
+    { "list_new",   NAT_LIST_NEW,   0, TY_LIST, {0} },
+    { "list_push",  NAT_LIST_PUSH,  2, TY_INT,  {TY_LIST, 0} },
+    { "list_pop",   NAT_LIST_POP,   1, TY_INT,  {TY_LIST} },
+    { "list_get",   NAT_LIST_GET,   2, TY_INT,  {TY_LIST, TY_INT} },
+    { "list_get_str",NAT_LIST_GET_STR,2,TY_STR, {TY_LIST, TY_INT} },
+    { "list_set",   NAT_LIST_SET,   3, TY_INT,  {TY_LIST, TY_INT, 0} },
+    { "list_len",   NAT_LIST_LEN,   1, TY_INT,  {TY_LIST} },
+    { "list_insert",NAT_LIST_INSERT,3, TY_INT,  {TY_LIST, TY_INT, 0} },
+    { "list_remove",NAT_LIST_REMOVE,2, TY_INT,  {TY_LIST, TY_INT} },
+    { "list_clear", NAT_LIST_CLEAR, 1, TY_INT,  {TY_LIST} },
+    { "list_reverse",NAT_LIST_REVERSE,1,TY_INT, {TY_LIST} },
+    { "list_sort",  NAT_LIST_SORT,  1, TY_INT,  {TY_LIST} },
+    { "list_contains",NAT_LIST_CONTAINS,2,TY_INT,{TY_LIST, 0} },
+    { "list_join",  NAT_LIST_JOIN,  2, TY_STR,  {TY_LIST, TY_STR} },
+    { "list_clone", NAT_LIST_CLONE, 1, TY_LIST, {TY_LIST} },
     { NULL, 0, 0, 0, {0} }
 };
 
@@ -735,6 +750,7 @@ static const char *tyname(int ty) {
     if (ty == TY_STR) return "string";
     if (ty == TY_VOID) return "void";
     if (ty == TY_SARR) return "strings";
+    if (ty == TY_LIST) return "list";
     char *b = bufs[bi++ & 7];
     if (is_ptr_ty(ty)) {
         snprintf(b, 128, "%s*", tyname(ptr_base(ty)));
@@ -896,6 +912,7 @@ static int parse_primary(int *t) {
             if (strcmp(name, "arr_len") == 0) {
                 int at;
                 if (parse_expr(&at) < 0) return -1;
+                if (at == TY_LIST) { expect(")"); emit1(OP_CALLN); emit32((uint32_t)NAT_LIST_LEN); *t = TY_INT; return 0; }
                 if (at != TY_INT && at != TY_SARR) die(line, "arr_len expects an array");
                 expect(")");
                 emit1(OP_ALEN); *t = TY_INT; return 0;
@@ -934,6 +951,7 @@ static int parse_primary(int *t) {
                     } else if (b->at[i] == TY_STR && at != TY_STR) die(line, "arg %d of %s must be string (got %s)", i + 1, b->name, tyname(at));
                     else if (b->at[i] == TY_INT && at != TY_INT) die(line, "arg %d of %s must be int (got %s)", i + 1, b->name, tyname(at));
                     else if (b->at[i] == TY_FLOAT && at != TY_FLOAT) die(line, "arg %d of %s must be double (got %s)", i + 1, b->name, tyname(at));
+                    else if (b->at[i] == TY_LIST && at != TY_LIST) die(line, "arg %d of %s must be list (got %s)", i + 1, b->name, tyname(at));
                 }
                 expect(")");
                 emit1(OP_CALLN); emit32((uint32_t)b->native);
@@ -988,6 +1006,11 @@ static int parse_primary(int *t) {
             }
             int it;
             if (parse_expr(&it) < 0) return -1;
+            if (var_type_of(name) == TY_LIST) {
+                if (it != TY_INT) die(line, "list index must be int");
+                expect("]");
+                emit1(OP_CALLN); emit32((uint32_t)NAT_LIST_GET); *t = TY_INT; return 0;
+            }
             expect("]");
             emit1(OP_ALOAD); *t = elem; return 0;
         }
@@ -1242,6 +1265,7 @@ static int parse_type(void) {
     else if (is_kw("double")) { next(); t = TY_FLOAT; }
     else if (is_kw("string")) { next(); t = TY_STR; }
     else if (is_kw("strings")) { next(); t = TY_SARR; }
+    else if (is_kw("list")) { next(); t = TY_LIST; }
     else if (is_kw("void")) { next(); t = TY_VOID; }
     else if (cur()->kind == TK_IDENT) {
         int si = find_struct(cur()->text);
@@ -1308,6 +1332,20 @@ static void parse_decl(void) {
             } else {
                 emit1(OP_PUSH); emit32((uint32_t)g_structs[struct_of(ty)].nfields);
                 emit1(OP_NEWOBJ);
+            }
+            emit1(OP_STORE); emit16((uint16_t)slot);
+            if (is_p(",")) { next(); continue; }
+            break;
+        }
+        if (ty == TY_LIST) {
+            if (is_p("[")) die(line, "list variables cannot be sized with []");
+            if (is_p("=")) {
+                next();
+                int et;
+                if (parse_expr(&et) < 0) return;
+                if (et != TY_LIST) die(line, "type mismatch in initializer of '%s': list vs %s", name, tyname(et));
+            } else {
+                emit1(OP_CALLN); emit32((uint32_t)NAT_LIST_NEW);
             }
             emit1(OP_STORE); emit16((uint16_t)slot);
             if (is_p(",")) { next(); continue; }
@@ -1483,6 +1521,7 @@ static int scan_matching(int open_pos) {
 
 static void emit_incdec(const char *nm, int dec, int line, int consume_postfix) {
     if (var_is_const(nm)) die(line, "cannot modify const variable '%s'", nm);
+    if (var_type_of(nm) == TY_LIST) die(line, "cannot use ++/-- on list elements (use list_set(xs, i, v))");
     if (is_p("[")) {
         if (var_type_of(nm) == TY_STR)
             die(line, "cannot index string variable '%s' with [] (use char_at(%s, i))", nm, nm);
@@ -1601,6 +1640,23 @@ static int try_parse_assign(void) {
         if (var_is_const(nm)) die(ln, "cannot modify const variable '%s'", nm);
         if (var_type_of(nm) == TY_STR)
             die(ln, "cannot index string variable '%s' with [] (use char_at(%s, i))", nm, nm);
+        if (var_type_of(nm) == TY_LIST) {
+            if (is_postfix) die(ln, "cannot use ++/-- on a list element");
+            next(); next(); /* ident '[' */
+            int vt;
+            var_load(nm, ln, &vt);
+            int it;
+            if (parse_expr(&it) < 0) return 1;
+            if (it != TY_INT) die(ln, "list index must be int");
+            expect("]");
+            if (strcmp(cur()->text, "=") != 0) die(ln, "list elements only support '=' assignment (use list_set(%s, i, v))", nm);
+            next();
+            int rt;
+            if (parse_expr(&rt) < 0) return 1;
+            emit1(OP_CALLN); emit32((uint32_t)NAT_LIST_SET);
+            emit1(OP_POP);
+            return 1;
+        }
         if (is_postfix) {
             int dec = nx->text[0] == '-';
             next(); /* ident; cur is now '[' */
@@ -1671,7 +1727,7 @@ static void parse_stmt(void) {
     int line = cur()->line;
     mark_line(line);
     if (is_p("{")) { parse_block(); return; }
-    if (is_kw("int") || is_kw("string") || is_kw("bool") || is_kw("strings") || is_kw("const") || is_kw("double") || stmt_starts_struct_decl()) { parse_decl(); return; }
+    if (is_kw("int") || is_kw("string") || is_kw("bool") || is_kw("strings") || is_kw("const") || is_kw("double") || is_kw("list") || stmt_starts_struct_decl()) { parse_decl(); return; }
     if (is_kw("if")) {
         next(); expect("(");
         int t;
@@ -1715,7 +1771,7 @@ static void parse_stmt(void) {
         int saved_fn = nlocals;
         g_scope_cur++;
         next(); expect("(");
-        if (is_kw("int") || is_kw("string") || is_kw("bool") || is_kw("strings") || is_kw("const") || is_kw("double")) parse_decl();
+        if (is_kw("int") || is_kw("string") || is_kw("bool") || is_kw("strings") || is_kw("const") || is_kw("double") || is_kw("list")) parse_decl();
         else if (!is_p(";")) { if (!try_parse_assign()) { int t; parse_expr(&t); emit1(OP_POP); } expect(";"); }
         else expect(";");
         uint32_t top = here();
@@ -2032,6 +2088,21 @@ static void parse_global(int ty) {
         expect(";");
         return;
     }
+    if (ty == TY_LIST) {
+        if (is_p("[")) die(line, "list variables cannot be sized with []");
+        if (is_p("=")) die(line, "global list initializer is not supported");
+        globals = (Global *)realloc(globals, sizeof(Global) * (size_t)(nglob + 1));
+        snprintf(globals[nglob].name, sizeof(globals[nglob].name), "%s", name);
+        globals[nglob].type = TY_LIST;
+        globals[nglob].idx = nglob;
+        globals[nglob].is_const = g_type_const;
+        int gidx = nglob++;
+        GInit gi; memset(&gi, 0, sizeof(gi));
+        gi.gidx = gidx; gi.type = TY_LIST;
+        if (nginits < 512) ginits[nginits++] = gi;
+        expect(";");
+        return;
+    }
     globals = (Global *)realloc(globals, sizeof(Global) * (size_t)(nglob + 1));
     snprintf(globals[nglob].name, sizeof(globals[nglob].name), "%s", name);
     globals[nglob].type = ty;
@@ -2108,6 +2179,8 @@ static void build_init_function(void) {
         } else if (g->alen > 0) {
             emit1(OP_PUSH); emit32((uint32_t)g->alen);
             emit1(OP_NEWARR);
+        } else if (g->type == TY_LIST) {
+            emit1(OP_CALLN); emit32((uint32_t)NAT_LIST_NEW);
         } else if (g->type == TY_INT || g->type == TY_FLOAT || is_ptr_ty(g->type)) {
             emit_push_i64(g->ival);
         } else {

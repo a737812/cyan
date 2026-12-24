@@ -1,0 +1,31 @@
+int main() {
+    list xs;
+    for (int i = 0; i < 5; i++) list_push(xs, i * 10);
+    print(list_len(xs));
+    print(xs[2]);
+    xs[2] = 77;
+    print(xs[2]);
+    print(list_pop(xs));
+    list_push(xs, 5);
+    list_sort(xs);
+    for (int i = 0; i < arr_len(xs); i++) print(xs[i]);
+    list_insert(xs, 1, 99);
+    print(list_remove(xs, 1));
+    list_reverse(xs);
+    print(list_contains(xs, 30));
+    print(list_contains(xs, 1234));
+    list_clear(xs);
+    print(list_len(xs));
+    list s;
+    list_push(s, "alpha");
+    list_push(s, "beta");
+    list_push(s, "gamma");
+    print(list_join(s, ", "));
+    string g = list_get_str(s, 1);
+    print(g);
+    list c = list_clone(s);
+    list_push(c, "delta");
+    print(list_len(s));
+    print(list_len(c));
+    return 0;
+}

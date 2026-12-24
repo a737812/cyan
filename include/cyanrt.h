@@ -72,7 +72,22 @@ enum {
     NAT_PRINT_DOUBLE = 61,/* print_double(d) -> int 0 */
     NAT_TO_DOUBLE = 62,   /* to_double(int) -> double bits */
     NAT_DOUBLE_TO_INT = 63,/* double_to_int(d) -> int (trunc) */
-    NAT_COUNT = 64
+    NAT_LIST_NEW = 64,    /* list_new()               -> list */
+    NAT_LIST_PUSH = 65,   /* list_push(xs, v)         -> int (new length) */
+    NAT_LIST_POP = 66,    /* list_pop(xs)             -> v */
+    NAT_LIST_GET = 67,    /* list_get(xs, i)          -> int slot */
+    NAT_LIST_SET = 68,    /* list_set(xs, i, v)       -> 0 */
+    NAT_LIST_LEN = 69,    /* list_len(xs)             -> int */
+    NAT_LIST_INSERT = 70, /* list_insert(xs, i, v)    -> int (new length) */
+    NAT_LIST_REMOVE = 71, /* list_remove(xs, i)       -> v (removed element) */
+    NAT_LIST_CLEAR = 72,  /* list_clear(xs)           -> 0 */
+    NAT_LIST_REVERSE = 73,/* list_reverse(xs)         -> 0 */
+    NAT_LIST_SORT = 74,   /* list_sort(xs)            -> 0 */
+    NAT_LIST_CONTAINS = 75,/* list_contains(xs, v)    -> int 0/1 */
+    NAT_LIST_GET_STR = 76,/* list_get_str(xs, i)      -> string */
+    NAT_LIST_JOIN = 77,   /* list_join(xs, sep)       -> string */
+    NAT_LIST_CLONE = 78,  /* list_clone(xs)           -> list */
+    NAT_COUNT = 79
 };
 
 /* Arity of each native, indexed by NAT_*. */
@@ -89,6 +104,23 @@ int64_t *rt_newarr(int64_t n);
 int64_t rt_arr_get(const int64_t *a, int64_t i);
 void rt_arr_set(int64_t *a, int64_t i, int64_t v);
 int64_t rt_arr_len(const int64_t *a);
+/* Dynamic lists (list / list_*).  A list handle is a GC object holding three
+ * slots: [0]=length [1]=capacity [2]=data array (an rt_newarr block), so the
+ * collector traces elements through the data array. */
+int64_t rt_list_new(void);
+int64_t rt_list_push(int64_t h, int64_t v);
+int64_t rt_list_pop(int64_t h);
+int64_t rt_list_get(int64_t h, int64_t i);
+int64_t rt_list_set(int64_t h, int64_t i, int64_t v);
+int64_t rt_list_len(int64_t h);
+int64_t rt_list_insert(int64_t h, int64_t i, int64_t v);
+int64_t rt_list_remove(int64_t h, int64_t i);
+int64_t rt_list_clear(int64_t h);
+int64_t rt_list_reverse(int64_t h);
+int64_t rt_list_sort(int64_t h);
+int64_t rt_list_contains(int64_t h, int64_t v);
+int64_t rt_list_join(int64_t h, int64_t sep);
+int64_t rt_list_clone(int64_t h);
 
 /* String helpers.  A string value is a 64-bit handle to a shared, mutable
  * byte buffer (mutable strings: `+=` / str_append modify the buffer in place,

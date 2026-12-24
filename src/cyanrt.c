@@ -92,6 +92,21 @@ const unsigned char cyanrt_argc[NAT_COUNT] = {
     /* 61 PRINT_DOUBLE */ 1,
     /* 62 TO_DOUBLE    */ 1,
     /* 63 DOUBLE_TO_INT*/ 1,
+    /* 64 LIST_NEW     */ 0,
+    /* 65 LIST_PUSH    */ 2,
+    /* 66 LIST_POP     */ 1,
+    /* 67 LIST_GET     */ 2,
+    /* 68 LIST_SET     */ 3,
+    /* 69 LIST_LEN     */ 1,
+    /* 70 LIST_INSERT  */ 3,
+    /* 71 LIST_REMOVE  */ 2,
+    /* 72 LIST_CLEAR   */ 1,
+    /* 73 LIST_REVERSE */ 1,
+    /* 74 LIST_SORT    */ 1,
+    /* 75 LIST_CONTAINS*/ 2,
+    /* 76 LIST_GET_STR */ 2,
+    /* 77 LIST_JOIN    */ 2,
+    /* 78 LIST_CLONE   */ 1,
 };
 
 void cyanrt_init(int argc, char **argv) {
@@ -666,6 +681,133 @@ static int64_t rt_cwd(void) {
 static double rt_dbits_to_d(int64_t b) { double d; memcpy(&d, &b, sizeof(d)); return d; }
 static int64_t rt_d_to_bits(double d) { int64_t b; memcpy(&b, &d, sizeof(b)); return b; }
 
+/* ---------------- dynamic lists ----------------
+ * A list handle points at a 3-slot GC array header h:
+ *   h[0] = length, h[1] = capacity, h[2] = data (rt_newarr block of cap slots).
+ * The header never moves, so list handles stay valid across growth; a grow
+ * allocates a fresh data block and the collector reclaims the old one. */
+static int64_t *list_head(int64_t hh) {
+    int64_t *h = (int64_t *)(intptr_t)hh;
+    if (!h) cyanrt_trap("null list dereference");
+    return h;
+}
+static int64_t *list_data(int64_t *h) { return (int64_t *)(intptr_t)h[2]; }
+static void list_reserve(int64_t *h, int64_t need) {
+    if (need <= h[1]) return;
+    int64_t nc = h[1] ? h[1] : 8;
+    while (nc < need) nc *= 2;
+    int64_t *nd = rt_newarr(nc);
+    int64_t *od = list_data(h);
+    for (int64_t i = 0; i < h[0]; i++) nd[i] = od[i];
+    h[1] = nc;
+    h[2] = (int64_t)(intptr_t)nd;
+}
+int64_t rt_list_new(void) {
+    int64_t *h = rt_newarr(3);
+    h[0] = 0; h[1] = 0; h[2] = 0;
+    return (int64_t)(intptr_t)h;
+}
+int64_t rt_list_push(int64_t hh, int64_t v) {
+    int64_t *h = list_head(hh);
+    list_reserve(h, h[0] + 1);
+    list_data(h)[h[0]++] = v;
+    return h[0];
+}
+int64_t rt_list_pop(int64_t hh) {
+    int64_t *h = list_head(hh);
+    if (h[0] <= 0) cyanrt_trap("pop from empty list");
+    return list_data(h)[--h[0]];
+}
+int64_t rt_list_get(int64_t hh, int64_t i) {
+    int64_t *h = list_head(hh);
+    if (i < 0 || i >= h[0]) cyanrt_trap("list index out of bounds");
+    return list_data(h)[i];
+}
+int64_t rt_list_set(int64_t hh, int64_t i, int64_t v) {
+    int64_t *h = list_head(hh);
+    if (i < 0 || i >= h[0]) cyanrt_trap("list index out of bounds");
+    list_data(h)[i] = v;
+    return 0;
+}
+int64_t rt_list_len(int64_t hh) { return list_head(hh)[0]; }
+int64_t rt_list_insert(int64_t hh, int64_t i, int64_t v) {
+    int64_t *h = list_head(hh);
+    if (i < 0 || i > h[0]) cyanrt_trap("list index out of bounds");
+    list_reserve(h, h[0] + 1);
+    int64_t *d = list_data(h);
+    for (int64_t k = h[0]; k > i; k--) d[k] = d[k - 1];
+    d[i] = v; h[0]++;
+    return h[0];
+}
+int64_t rt_list_remove(int64_t hh, int64_t i) {
+    int64_t *h = list_head(hh);
+    if (i < 0 || i >= h[0]) cyanrt_trap("list index out of bounds");
+    int64_t *d = list_data(h);
+    int64_t v = d[i];
+    for (int64_t k = i; k + 1 < h[0]; k++) d[k] = d[k + 1];
+    h[0]--;
+    return v;
+}
+int64_t rt_list_clear(int64_t hh) { list_head(hh)[0] = 0; return 0; }
+int64_t rt_list_reverse(int64_t hh) {
+    int64_t *h = list_head(hh);
+    int64_t *d = list_data(h);
+    for (int64_t i = 0, j = h[0] - 1; i < j; i++, j--) { int64_t t = d[i]; d[i] = d[j]; d[j] = t; }
+    return 0;
+}
+int64_t rt_list_sort(int64_t hh) {
+    int64_t *h = list_head(hh);
+    int64_t *d = list_data(h);
+    /* insertion sort for small lists, shell sort otherwise (O(n^1.3)) */
+    int64_t n = h[0];
+    if (n < 2) return 0;
+    for (int64_t gap = n / 2; gap > 0; gap /= 2) {
+        for (int64_t i = gap; i < n; i++) {
+            int64_t v = d[i], j = i;
+            while (j >= gap && d[j - gap] > v) { d[j] = d[j - gap]; j -= gap; }
+            d[j] = v;
+        }
+    }
+    return 0;
+}
+int64_t rt_list_contains(int64_t hh, int64_t v) {
+    int64_t *h = list_head(hh);
+    int64_t *d = list_data(h);
+    for (int64_t i = 0; i < h[0]; i++) if (d[i] == v) return 1;
+    return 0;
+}
+int64_t rt_list_join(int64_t hh, int64_t seph) {
+    int64_t *h = list_head(hh);
+    int64_t *d = list_data(h);
+    const char *sp = sdata(seph);
+    int64_t sl = s_len(seph);
+    int64_t total = 0;
+    for (int64_t i = 0; i < h[0]; i++) total += s_len(d[i]);
+    if (h[0] > 1) total += sl * (h[0] - 1);
+    int64_t sh = cstr_alloc(total, total + 1);
+    CStr *s = S(sh);
+    char *p = s->data;
+    for (int64_t i = 0; i < h[0]; i++) {
+        int64_t l = s_len(d[i]);
+        if (l) memcpy(p, sdata(d[i]), (rt_size_t)l);
+        p += l;
+        if (i + 1 < h[0]) { if (sl) memcpy(p, sp, (rt_size_t)sl); p += sl; }
+    }
+    *p = 0;
+    s->len = total;
+    return sh;
+}
+int64_t rt_list_clone(int64_t hh) {
+    int64_t *h = list_head(hh);
+    int64_t nh = rt_list_new();
+    int64_t *n = (int64_t *)(intptr_t)nh;
+    list_reserve(n, h[0]);
+    int64_t *od = list_data(h), *nd = list_data(n);
+    for (int64_t i = 0; i < h[0]; i++) nd[i] = od[i];
+    n[0] = h[0];
+    return nh;
+}
+
 int64_t cyanrt_native(int idx, const int64_t *a, int argc) {
     (void)argc;
     switch (idx) {
@@ -767,6 +909,21 @@ int64_t cyanrt_native(int idx, const int64_t *a, int argc) {
     }
     case NAT_TO_DOUBLE: return rt_d_to_bits((double)a[0]);
     case NAT_DOUBLE_TO_INT: return (int64_t)rt_dbits_to_d(a[0]);
+    case NAT_LIST_NEW: return rt_list_new();
+    case NAT_LIST_PUSH: return rt_list_push(a[0], a[1]);
+    case NAT_LIST_POP: return rt_list_pop(a[0]);
+    case NAT_LIST_GET: return rt_list_get(a[0], a[1]);
+    case NAT_LIST_SET: return rt_list_set(a[0], a[1], a[2]);
+    case NAT_LIST_LEN: return rt_list_len(a[0]);
+    case NAT_LIST_INSERT: return rt_list_insert(a[0], a[1], a[2]);
+    case NAT_LIST_REMOVE: return rt_list_remove(a[0], a[1]);
+    case NAT_LIST_CLEAR: return rt_list_clear(a[0]);
+    case NAT_LIST_REVERSE: return rt_list_reverse(a[0]);
+    case NAT_LIST_SORT: return rt_list_sort(a[0]);
+    case NAT_LIST_CONTAINS: return rt_list_contains(a[0], a[1]);
+    case NAT_LIST_GET_STR: return rt_list_get(a[0], a[1]);
+    case NAT_LIST_JOIN: return rt_list_join(a[0], a[1]);
+    case NAT_LIST_CLONE: return rt_list_clone(a[0]);
     case NAT_FILE_APPEND: {
         const char *path = sdata(a[0]);
         FILE *f = fopen(path, "ab");
