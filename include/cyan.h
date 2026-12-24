@@ -5,7 +5,7 @@
 
 #include <stdint.h>
 
-#define CYAN_VERSION "1.6.0"
+#define CYAN_VERSION "1.7.0"
 
 /* Maximum nesting depth accepted by the compiler for a single expression
  * (parentheses, ternary branches, unary operators). Keeps cyanc's recursive
@@ -19,7 +19,7 @@
 #define CYAN_STACK_CAP 65536
 
 #define CYB_MAGIC "CYAN"
-#define CYB_VERSION 2
+#define CYB_VERSION 3
 
 enum {
     OP_NOP    = 0x00,
@@ -60,6 +60,13 @@ enum {
     OP_ALOAD  = 0x41,
     OP_ASTORE = 0x42,
     OP_ALEN   = 0x43,
+    OP_NEWOBJ = 0x44, /* pop nfields -> push zeroed struct object handle */
+    OP_FGET   = 0x45, /* u16 field idx: pop handle, push field value */
+    OP_FSET   = 0x46, /* u16 field idx: pop value, pop handle */
+    OP_ADDR_LOCAL = 0x47, /* u16 slot: push &locals[slot] */
+    OP_ADDR_GLOB  = 0x48, /* u32 idx: push &globals[idx] */
+    OP_PLOAD  = 0x49, /* pop address -> push *address */
+    OP_PSTORE = 0x4A, /* pop value, pop address -> *address = value */
     OP_HALT   = 0x50
 };
 

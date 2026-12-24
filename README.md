@@ -27,6 +27,8 @@ Hello, Cyan!
   不会截断为 32 位；`const` 强制只读
 - **完整的数据模型**：`int`（64 位）、`string`（共享可变缓冲区，`+=` 原地追加摊还 O(1)、`+` 新建、`str_copy` 独立副本）、
   `strings`（字符串数组）、`int a[N]`、`bool`、`const`（强制只读），全局变量与数组，C 风格数组形参 `int a[]`
+- **结构体与指针**：`struct Name { int x; string tag; ... };`（扁平结构体，自动清零构造，按句柄传参/返回）、
+  指针 `T *p`、`&x`、`*p` 读写、`p->field` 访问；GC 统一管理结构体块与字符串字段
 - **自动内存回收**：字符串与数组由保守 mark/sweep GC 自动回收（安全点检查 + 自适应阈值），
   也可显式调用 `gc()` 立即回收
 - **现代控制流**：`if/else`、`while`、`for`、`do..while`、`switch/case/default`（含贯穿与 `break`/`continue`）、

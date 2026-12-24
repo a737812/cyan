@@ -246,8 +246,10 @@ static int inst_size(uint8_t op) {
     case OP_PUSH: case OP_PUSHS: case OP_GLOAD: case OP_GSTORE:
     case OP_JMP: case OP_JZ: case OP_JNZ: case OP_CALL: case OP_CALLN:
         return 5;
-    case OP_LOAD: case OP_STORE:
+    case OP_LOAD: case OP_STORE: case OP_FGET: case OP_FSET: case OP_ADDR_LOCAL:
         return 3;
+    case OP_ADDR_GLOB:
+        return 5;
     default:
         return 1;
     }
@@ -262,6 +264,8 @@ static int op_known(uint8_t op) {
     case OP_EQ: case OP_NE: case OP_LT: case OP_LE: case OP_GT: case OP_GE: case OP_LNOT:
     case OP_JMP: case OP_JZ: case OP_JNZ: case OP_CALL: case OP_CALLN: case OP_RET:
     case OP_NEWARR: case OP_ALOAD: case OP_ASTORE: case OP_ALEN: case OP_HALT:
+    case OP_NEWOBJ: case OP_FGET: case OP_FSET: case OP_ADDR_LOCAL: case OP_ADDR_GLOB:
+    case OP_PLOAD: case OP_PSTORE:
         return 1;
     default:
         return 0;
@@ -300,6 +304,8 @@ static JitFn compile_func(uint32_t fidx) {
         else if ((op == OP_GLOAD || op == OP_GSTORE) && rd_u32(c + pc + 1) >= g_p->nglob) ok = 0;
         else if ((op == OP_LOAD || op == OP_STORE) && (rd_u16(c + pc + 1) >= JVM_LOCALS || rd_u16(c + pc + 1) >= fn->nlocals)) ok = 0;
         else if (op == OP_CALL && rd_u32(c + pc + 1) >= g_p->nfunc) ok = 0;
+        else if (op == OP_ADDR_GLOB && rd_u32(c + pc + 1) >= g_p->nglob) ok = 0;
+        else if (op == OP_ADDR_LOCAL && (rd_u16(c + pc + 1) >= JVM_LOCALS || rd_u16(c + pc + 1) >= fn->nlocals)) ok = 0;
         else if (op == OP_CALLN && rd_u32(c + pc + 1) >= NAT_COUNT) ok = 0;
         else if (op == OP_JMP || op == OP_JZ || op == OP_JNZ) {
             int64_t tgt = (int64_t)(pc + 5) + rd_i32(c + pc + 1);
@@ -332,7 +338,10 @@ static JitFn compile_func(uint32_t fidx) {
             case OP_PUSH: case OP_PUSHS: case OP_LOAD: case OP_GLOAD: out = s + 1; break;
             case OP_DUP: need = 1; out = s + 1; break;
             case OP_POP: case OP_STORE: case OP_GSTORE: need = 1; out = s - 1; break;
-            case OP_NEG: case OP_BNOT: case OP_LNOT: case OP_NEWARR: case OP_ALEN: need = 1; break;
+            case OP_NEG: case OP_BNOT: case OP_LNOT: case OP_NEWARR: case OP_ALEN:
+            case OP_NEWOBJ: case OP_FGET: case OP_PLOAD: need = 1; break;
+            case OP_FSET: case OP_PSTORE: need = 2; out = s - 2; break;
+            case OP_ADDR_LOCAL: case OP_ADDR_GLOB: out = s + 1; break;
             case OP_ADD: case OP_SUB: case OP_MUL: case OP_DIV: case OP_MOD:
             case OP_BAND: case OP_BOR: case OP_BXOR: case OP_SHL: case OP_SHR:
             case OP_EQ: case OP_NE: case OP_LT: case OP_LE: case OP_GT: case OP_GE:
@@ -688,6 +697,53 @@ static JitFn compile_func(uint32_t fidx) {
             st_load(&b, 7, -8);
             call_helper(&b, (void *)rt_arr_len);
             st_store(&b, 0, -8);
+            break;
+        case OP_NEWOBJ:
+            st_load(&b, 7, -8);
+            call_helper(&b, (void *)rt_newobj);
+            st_store(&b, 0, -8);
+            call_helper(&b, (void *)cyanrt_gc_poll);
+            break;
+        case OP_FGET: {
+            uint32_t fi = rd_u16(c + pc + 1);
+            st_load(&b, 7, -8);
+            eb(&b, 0xBE); e32(&b, fi);                 /* mov esi, field */
+            call_helper(&b, (void *)rt_fget);
+            st_store(&b, 0, -8);
+            break;
+        }
+        case OP_FSET: {
+            uint32_t fi = rd_u16(c + pc + 1);
+            st_load(&b, 7, -16);                       /* rdi = handle */
+            eb(&b, 0xBE); e32(&b, fi);                 /* esi = field */
+            st_load(&b, 2, -8);                        /* rdx = value */
+            call_helper(&b, (void *)rt_fset);
+            sub_rbx_imm(&b, 2);
+            break;
+        }
+        case OP_ADDR_LOCAL: {
+            uint32_t slot = rd_u16(c + pc + 1);
+            rex(&b, 1, 0, 0, 1); eb(&b, 0x8D); eb(&b, 0x86); e32(&b, slot * 8); /* lea rax,[r14+disp32] */
+            st_store(&b, 0, 0); inc_rbx(&b);
+            break;
+        }
+        case OP_ADDR_GLOB: {
+            uint32_t gi = rd_u32(c + pc + 1);
+            load_ctx(&b, 2, (int)offsetof(JitCtx, globals));
+            rex(&b, 1, 0, 0, 0); eb(&b, 0x8D); eb(&b, 0x82); e32(&b, gi * 8);   /* lea rax,[rdx+disp32] */
+            st_store(&b, 0, 0); inc_rbx(&b);
+            break;
+        }
+        case OP_PLOAD:
+            st_load(&b, 7, -8);
+            call_helper(&b, (void *)rt_pload);
+            st_store(&b, 0, -8);
+            break;
+        case OP_PSTORE:
+            st_load(&b, 7, -16);                       /* rdi = addr */
+            st_load(&b, 6, -8);                        /* rsi = value */
+            call_helper(&b, (void *)rt_pstore);
+            sub_rbx_imm(&b, 2);
             break;
         default:
             b.err = 1;

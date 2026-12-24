@@ -169,8 +169,10 @@ static int inst_size(uint8_t op) {
     case OP_PUSH: case OP_PUSHS: case OP_GLOAD: case OP_GSTORE:
     case OP_JMP: case OP_JZ: case OP_JNZ: case OP_CALL: case OP_CALLN:
         return 5;
-    case OP_LOAD: case OP_STORE:
+    case OP_LOAD: case OP_STORE: case OP_FGET: case OP_FSET: case OP_ADDR_LOCAL:
         return 3;
+    case OP_ADDR_GLOB:
+        return 5;
     default:
         return 1;
     }
@@ -184,6 +186,8 @@ static int op_known(uint8_t op) {
     case OP_EQ: case OP_NE: case OP_LT: case OP_LE: case OP_GT: case OP_GE: case OP_LNOT:
     case OP_JMP: case OP_JZ: case OP_JNZ: case OP_CALL: case OP_CALLN: case OP_RET:
     case OP_NEWARR: case OP_ALOAD: case OP_ASTORE: case OP_ALEN: case OP_HALT:
+    case OP_NEWOBJ: case OP_FGET: case OP_FSET: case OP_ADDR_LOCAL: case OP_ADDR_GLOB:
+    case OP_PLOAD: case OP_PSTORE:
         return 1;
     default:
         return 0;
@@ -261,6 +265,8 @@ static JitFn compile_func(uint32_t fidx) {
         else if ((op == OP_GLOAD || op == OP_GSTORE) && rd_u32(c + pc + 1) >= g_p->nglob) ok = 0;
         else if ((op == OP_LOAD || op == OP_STORE) && (rd_u16(c + pc + 1) >= JVM_LOCALS || rd_u16(c + pc + 1) >= fn->nlocals)) ok = 0;
         else if (op == OP_CALL && rd_u32(c + pc + 1) >= g_p->nfunc) ok = 0;
+        else if (op == OP_ADDR_GLOB && rd_u32(c + pc + 1) >= g_p->nglob) ok = 0;
+        else if (op == OP_ADDR_LOCAL && (rd_u16(c + pc + 1) >= JVM_LOCALS || rd_u16(c + pc + 1) >= fn->nlocals)) ok = 0;
         else if (op == OP_CALLN && rd_u32(c + pc + 1) >= NAT_COUNT) ok = 0;
         else if (op == OP_JMP || op == OP_JZ || op == OP_JNZ) {
             int64_t tgt = (int64_t)(pc + 5) + rd_i32(c + pc + 1);
@@ -290,7 +296,10 @@ static JitFn compile_func(uint32_t fidx) {
             case OP_PUSH: case OP_PUSHS: case OP_LOAD: case OP_GLOAD: out = s + 1; break;
             case OP_DUP: need = 1; out = s + 1; break;
             case OP_POP: case OP_STORE: case OP_GSTORE: need = 1; out = s - 1; break;
-            case OP_NEG: case OP_BNOT: case OP_LNOT: case OP_NEWARR: case OP_ALEN: need = 1; break;
+            case OP_NEG: case OP_BNOT: case OP_LNOT: case OP_NEWARR: case OP_ALEN:
+            case OP_NEWOBJ: case OP_FGET: case OP_PLOAD: need = 1; break;
+            case OP_FSET: case OP_PSTORE: need = 2; out = s - 2; break;
+            case OP_ADDR_LOCAL: case OP_ADDR_GLOB: out = s + 1; break;
             case OP_ADD: case OP_SUB: case OP_MUL: case OP_DIV: case OP_MOD:
             case OP_BAND: case OP_BOR: case OP_BXOR: case OP_SHL: case OP_SHR:
             case OP_EQ: case OP_NE: case OP_LT: case OP_LE: case OP_GT: case OP_GE:
@@ -584,6 +593,54 @@ static JitFn compile_func(uint32_t fidx) {
             load_st_top(&b, 0, 1);
             call_helper(&b, (void *)rt_arr_len);
             store_st_top(&b, 0, 1);
+            break;
+        case OP_NEWOBJ:
+            load_st_top(&b, 0, 1);
+            call_helper(&b, (void *)rt_newobj);
+            store_st_top(&b, 0, 1);
+            call_helper(&b, (void *)cyanrt_gc_poll);
+            break;
+        case OP_FGET: {
+            uint32_t fi = rd_u16(c + pc + 1);
+            load_st_top(&b, 0, 1);
+            mov_imm64(&b, 1, fi);
+            call_helper(&b, (void *)rt_fget);
+            store_st_top(&b, 0, 1);
+            break;
+        }
+        case OP_FSET: {
+            uint32_t fi = rd_u16(c + pc + 1);
+            load_st_top(&b, 0, 2);              /* x0 = handle */
+            load_st_top(&b, 2, 1);              /* x2 = value */
+            mov_imm64(&b, 1, fi);               /* x1 = field */
+            call_helper(&b, (void *)rt_fset);
+            sub_imm(&b, 20, 20, 2);
+            break;
+        }
+        case OP_ADDR_LOCAL: {
+            uint32_t slot = rd_u16(c + pc + 1);
+            add_imm(&b, 0, 22, slot * 8);
+            push_x0(&b);
+            break;
+        }
+        case OP_ADDR_GLOB: {
+            uint32_t gi = rd_u32(c + pc + 1);
+            ldr_imm(&b, 1, 19, 16);             /* x1 = ctx->globals */
+            mov_imm64(&b, 0, (uint64_t)gi * 8);
+            add_reg(&b, 0, 1, 0, 0);
+            push_x0(&b);
+            break;
+        }
+        case OP_PLOAD:
+            load_st_top(&b, 0, 1);
+            call_helper(&b, (void *)rt_pload);
+            store_st_top(&b, 0, 1);
+            break;
+        case OP_PSTORE:
+            load_st_top(&b, 0, 2);              /* x0 = address */
+            load_st_top(&b, 1, 1);              /* x1 = value */
+            call_helper(&b, (void *)rt_pstore);
+            sub_imm(&b, 20, 20, 2);
             break;
         default:
             b.err = 1;

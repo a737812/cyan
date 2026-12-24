@@ -1,4 +1,4 @@
-# Cyan 字节码规范（CYB v2）
+# Cyan 字节码规范（CYB v3）
 
 Cyan 程序以 `.cyb` 文件分发，由 `cyanvm`（解释器 / JIT）执行，或由 `cyanaot` 翻译为原生可执行文件。
 本文档描述文件格式、指令集与运行时 ABI —— 它们共同构成 `1.0` 版的稳定接口。
@@ -21,7 +21,7 @@ Cyan 程序以 `.cyb` 文件分发，由 `cyanvm`（解释器 / JIT）执行，�
 ```
 偏移  大小  内容
 0     4     魔数 "CYAN"
-4     2     版本 = 2
+4     2     版本 = 3
 6     2     标志 = 0
 8     4     常量池数 nconst
 12    4     函数数 nfunc
@@ -35,7 +35,7 @@ Cyan 程序以 `.cyb` 文件分发，由 `cyanvm`（解释器 / JIT）执行，�
                [u32 nlines][u32 pc][u32 line] × nlines   （v2 行号表：pc 升序）
 ```
 
-加载器（`bytecode.c`）的校验：文件 ≥ 24 字节、魔数为 `CYAN`、版本为 2、`nconst/nfunc ≤ 100000`、
+加载器（`bytecode.c`）的校验：文件 ≥ 24 字节、魔数为 `CYAN`、版本为 3、`nconst/nfunc ≤ 100000`、
 `nglob ≤ 1000000`、`code_len ≤ 16 MiB`、`nlines ≤ code_len + 1`、entry 在范围内；任何越界都返回错误而不是崩溃。
 `cyanas` 生成的字节码行号表为空（`nlines = 0`）。运行时 trap 用行号表把当前 `pc` 映射为源码行号。
 
@@ -85,6 +85,13 @@ Cyan 程序以 `.cyb` 文件分发，由 `cyanvm`（解释器 / JIT）执行，�
 | 0x41 | `aload` | | pop 下标 i, pop 数组 a → push a[i]（越界 trap） |
 | 0x42 | `astore` | | pop 值 v, pop 下标 i, pop 数组 a → a[i]=v（越界 trap） |
 | 0x43 | `alen` | | pop 数组 a → push 长度 |
+| 0x44 | `newobj nfields` | | pop 字段数 n → push 零初始化结构体句柄（布局同数组，长度在 `[-1]`）（v3） |
+| 0x45 | `fget idx` | u16 | pop 句柄 → push 字段 idx（v3） |
+| 0x46 | `fset idx` | u16 | pop 值、pop 句柄 → 写字段 idx（v3） |
+| 0x47 | `addr_local slot` | u16 | push 局部槽位地址（v3） |
+| 0x48 | `addr_glob idx` | u32 | push 全局槽位地址（v3） |
+| 0x49 | `pload` | | pop 地址 → push `*(i64*)addr`（空指针 trap）（v3） |
+| 0x4a | `pstore` | | pop 值、pop 地址 → `*(i64*)addr = v`（空指针 trap）（v3） |
 | 0x50 | `halt` | | 结束程序（返回 0） |
 
 比较指令把布尔结果规范化为 0/1。整数运算回绕；除零、取模零、数组越界、递归溢出都是 **runtime trap**：
@@ -185,7 +192,7 @@ Cyan 程序以 `.cyb` 文件分发，由 `cyanvm`（解释器 / JIT）执行，�
 
 ## 6. 版本与兼容性
 
-- 魔数 `CYAN` + 版本 2 的文件由 1.3 及之后所有工具（`cyanc` / `cyanas` / `cyanvm` / `cyanaot`）互认；
-  v1 文件（无行号表）会被以 `unsupported version 1` 拒绝。
+- 魔数 `CYAN` + 版本 3 的文件由 1.7 及之后所有工具互认（v2 增加行号表，v3 增加结构体/指针指令）；
+  旧版本文件会被以 `unsupported version N` 拒绝。
 - 新增指令或改变原生函数编号需要提升版本号。
 - 前身 AetherRT 的 `AEBC` 字节码与本规范不兼容（加载器会明确拒绝）。

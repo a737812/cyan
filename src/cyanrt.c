@@ -152,6 +152,31 @@ void rt_arr_set(int64_t *a, int64_t i, int64_t v) {
     a[i] = v;
 }
 
+/* ---------------- structs (flat objects) and raw pointers ---------------- */
+/* A struct object has the same layout as an array (length in slot [-1]), so
+ * the GC marks its fields as roots and frees it like any other array block. */
+int64_t *rt_newobj(int64_t nfields) { return rt_newarr(nfields); }
+int64_t rt_fget(int64_t h, int64_t idx) {
+    const int64_t *o = (const int64_t *)(intptr_t)h;
+    if (!o) cyanrt_trap("null struct dereference");
+    if (idx < 0 || idx >= o[-1]) cyanrt_trap("bad struct field index");
+    return o[idx];
+}
+void rt_fset(int64_t h, int64_t idx, int64_t v) {
+    int64_t *o = (int64_t *)(intptr_t)h;
+    if (!o) cyanrt_trap("null struct dereference");
+    if (idx < 0 || idx >= o[-1]) cyanrt_trap("bad struct field index");
+    o[idx] = v;
+}
+int64_t rt_pload(int64_t addr) {
+    if (!addr) cyanrt_trap("null pointer dereference");
+    return *(const int64_t *)(intptr_t)addr;
+}
+void rt_pstore(int64_t addr, int64_t v) {
+    if (!addr) cyanrt_trap("null pointer dereference");
+    *(int64_t *)(intptr_t)addr = v;
+}
+
 /* ---------------- strings (shared mutable buffers) ---------------- */
 
 /* ---------------- conservative mark/sweep GC ----------------

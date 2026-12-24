@@ -36,7 +36,8 @@ static int aot_inst_size(uint8_t op) {
     switch (op) {
     case OP_PUSH: case OP_PUSHS: case OP_GLOAD: case OP_GSTORE:
     case OP_JMP: case OP_JZ: case OP_JNZ: case OP_CALL: case OP_CALLN: return 5;
-    case OP_LOAD: case OP_STORE: return 3;
+    case OP_LOAD: case OP_STORE: case OP_FGET: case OP_FSET: case OP_ADDR_LOCAL: return 3;
+    case OP_ADDR_GLOB: return 5;
     default: return 1;
     }
 }
@@ -72,7 +73,9 @@ static int aot_stack_max(const CybProgram *p, uint32_t fi, int *max_out) {
         case OP_PUSH: case OP_PUSHS: case OP_LOAD: case OP_GLOAD: out = s + 1; break;
         case OP_DUP: need = 1; out = s + 1; break;
         case OP_POP: case OP_STORE: case OP_GSTORE: need = 1; out = s - 1; break;
-        case OP_NEG: case OP_BNOT: case OP_LNOT: case OP_NEWARR: case OP_ALEN: need = 1; break;
+        case OP_NEG: case OP_BNOT: case OP_LNOT: case OP_NEWARR: case OP_NEWOBJ: case OP_ALEN: case OP_FGET: case OP_PLOAD: need = 1; break;
+        case OP_FSET: case OP_PSTORE: need = 2; out = s - 2; break;
+        case OP_ADDR_LOCAL: case OP_ADDR_GLOB: out = s + 1; break;
         case OP_ADD: case OP_SUB: case OP_MUL: case OP_DIV: case OP_MOD:
         case OP_BAND: case OP_BOR: case OP_BXOR: case OP_SHL: case OP_SHR:
         case OP_EQ: case OP_NE: case OP_LT: case OP_LE: case OP_GT: case OP_GE:
@@ -258,6 +261,13 @@ static int gen_func(FILE *o, CybProgram *p, uint32_t fi) {
             fprintf(o, "; rt_arr_set(ap, idx, v); } }\n");
             break;
         case OP_ALEN: fprintf(o, "  { i64 arr = st[--sp]; st[sp++] = rt_arr_len((const i64 *)(long)arr); }\n"); break;
+        case OP_NEWOBJ: fprintf(o, "  st[sp-1] = (i64)(long)rt_newobj(st[sp-1]); cyanrt_gc_poll();\n"); break;
+        case OP_FGET: fprintf(o, "  st[sp-1] = rt_fget(st[sp-1], %u);\n", (unsigned)rd_u16(c + pc)); pc += 2; break;
+        case OP_FSET: fprintf(o, "  rt_fset(st[sp-2], %u, st[sp-1]); sp -= 2;\n", (unsigned)rd_u16(c + pc)); pc += 2; break;
+        case OP_ADDR_LOCAL: fprintf(o, "  st[sp++] = (i64)(long)&lv[%u];\n", (unsigned)rd_u16(c + pc)); pc += 2; break;
+        case OP_ADDR_GLOB: fprintf(o, "  st[sp++] = (i64)(long)&G[%u];\n", (unsigned)rd_u32(c + pc)); pc += 4; break;
+        case OP_PLOAD: fprintf(o, "  st[sp-1] = rt_pload(st[sp-1]);\n"); break;
+        case OP_PSTORE: fprintf(o, "  rt_pstore(st[sp-2], st[sp-1]); sp -= 2;\n"); break;
         case OP_HALT: fprintf(o, "  return 0;\n"); break;
         default:
             fprintf(stderr, "cyanaot: illegal opcode 0x%02x at %u in %s\n", op, at, fn->name);
@@ -356,6 +366,8 @@ int main(int argc, char **argv) {
         fprintf(o, "static int __cyan_depth;\n#define __CYAN_MAX_DEPTH %ld\n", maxd);
     }
     fprintf(o, "extern i64 *rt_newarr(i64 n); extern i64 rt_arr_get(const i64 *a, i64 i);\n");
+    fprintf(o, "extern i64 *rt_newobj(i64 n); extern i64 rt_fget(i64 h, i64 i); extern void rt_fset(i64 h, i64 i, i64 v);\n");
+    fprintf(o, "extern i64 rt_pload(i64 a); extern void rt_pstore(i64 a, i64 v);\n");
     fprintf(o, "extern void rt_arr_set(i64 *a, i64 i, i64 v); extern i64 rt_arr_len(const i64 *a);\n");
     fprintf(o, "static const char *K[%u] = {", p.nconst ? p.nconst : 1);
     for (uint32_t i = 0; i < p.nconst; i++) { if (i) fputc(',', o); emit_cstr(o, p.consts[i]); }

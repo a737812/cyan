@@ -64,6 +64,12 @@ enum {
 /* Arity of each native, indexed by NAT_*. */
 extern const unsigned char cyanrt_argc[NAT_COUNT];
 
+/* Struct objects (flat: nfields 64-bit slots, length stored at [-1]) and raw pointers. */
+int64_t *rt_newobj(int64_t nfields);
+int64_t rt_fget(int64_t h, int64_t idx);
+void rt_fset(int64_t h, int64_t idx, int64_t v);
+int64_t rt_pload(int64_t addr);
+void rt_pstore(int64_t addr, int64_t v);
 /* Heap helpers used by AOT-generated C code and the VM/JIT. */
 int64_t *rt_newarr(int64_t n);
 int64_t rt_arr_get(const int64_t *a, int64_t i);

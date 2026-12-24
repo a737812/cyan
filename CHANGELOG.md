@@ -1,5 +1,29 @@
 # Changelog
 
+## v1.7.0
+
+结构体与指针（"能写软件"档第一步）：字节码 CYB v3 新增 7 条指令，三后端同步实现。
+
+### 语言
+- **`struct`**：顶层 `struct Name { int x; string tag; ... };`（最多 32 个结构体、每个 32 个扁平字段，
+  字段可为 `int` / `string` / 指针）。`Name x;` 自动 `newobj` 构造并清零；`Name y = expr;` 从同类型表达式初始化；
+  `x.f = e` / `x.f += e` / `x.f++` / `--` 均可；结构体作为句柄可作函数实参、返回值与全局变量（全局在 `__init__` 构造）。
+  嵌套结构体字段不允许（可放指向结构体的指针）。
+- **指针**：`int *p`、`string *p`、`Point *p`；`&x` 取局部/全局变量地址；`*p` 读，`*p = e` / `*p += e` 写；
+  `p->f` 访问结构体字段（含 `p->f = e` / `+=` / `++`）。局部变量声明支持 `Point p;` / `Point *pp = &p;`。
+- 结构体对象布局同数组（长度在 `[-1]`），GC 自动把字段作为根扫描并释放；字符串字段/指针字段在 GC 后保持有效。
+- 新 trap：`null pointer dereference`、`null struct dereference`、`bad struct field index`。
+
+### 字节码 / 后端（CYB v3）
+- 新指令：`newobj`(0x44)、`fget`(0x45)、`fset`(0x46)、`addr_local`(0x47)、`addr_glob`(0x48)、
+  `pload`(0x49)、`pstore`(0x4a)。`CYB_VERSION` 升至 3（旧 v2 文件被拒绝）。
+- 解释器、x86_64/AArch64 JIT（含验证器栈深/操作数校验）、AOT（含栈深分析与生成代码、extern 声明）全部支持；
+  JIT 与 AOT 的字段/指针操作通过运行时辅助 `rt_newobj/rt_fget/rt_fset/rt_pload/rt_pstore` 实现。
+
+### 测试
+- 新增 `tests/cases/struct_ptr.cy`（字段读写/复合赋值/++、结构体传参返回、指针读写、`p->f`、结构体指针字段、
+  全局结构体/全局指针、GC 后字符串字段存活），以及 `struct_bad_field` / `struct_field_type` 编译期错误用例（共 64 项测试）。
+
 ## v1.6.0
 
 修复块作用域回归 P0 + 多文件项目地基。
