@@ -721,6 +721,14 @@ static const Builtin builtins[] = {
     { "ffi_from_cstr",NAT_FFI_FROM_CSTR,1,TY_STR,{TY_INT} },
     { "ffi_free",   NAT_FFI_FREE,   1, TY_INT,  {TY_INT} },
     { "ffi_err",    NAT_ERR_MSG,    0, TY_STR,  {0} },
+    { "gui_open",   NAT_GUI_OPEN,   3, TY_INT,  {TY_STR, TY_INT, TY_INT} },
+    { "gui_close",  NAT_GUI_CLOSE,  0, TY_INT,  {0} },
+    { "gui_poll",   NAT_GUI_POLL,   0, TY_INT,  {0} },
+    { "gui_clear",  NAT_GUI_CLEAR,  1, TY_INT,  {TY_INT} },
+    { "gui_rect",   NAT_GUI_RECT,   5, TY_INT,  {TY_INT, TY_INT, TY_INT, TY_INT, TY_INT} },
+    { "gui_text",   NAT_GUI_TEXT,   4, TY_INT,  {TY_INT, TY_INT, TY_STR, TY_INT} },
+    { "gui_flush",  NAT_GUI_FLUSH,  0, TY_INT,  {0} },
+    { "gui_alert",  NAT_GUI_ALERT,  2, TY_INT,  {TY_STR, TY_STR} },
     { NULL, 0, 0, 0, {0} }
 };
 

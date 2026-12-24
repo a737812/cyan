@@ -119,6 +119,14 @@ const unsigned char cyanrt_argc[NAT_COUNT] = {
     /* 88 FFI_FROM_CSTR*/ 1,
     /* 89 FFI_FREE     */ 1,
     /* 90 FFI_CALL_I32 */ 7,
+    /* 91 GUI_OPEN     */ 3,
+    /* 92 GUI_CLOSE    */ 0,
+    /* 93 GUI_POLL     */ 0,
+    /* 94 GUI_CLEAR    */ 1,
+    /* 95 GUI_RECT     */ 5,
+    /* 96 GUI_TEXT     */ 4,
+    /* 97 GUI_FLUSH    */ 0,
+    /* 98 GUI_ALERT    */ 2,
 };
 
 void cyanrt_init(int argc, char **argv) {
@@ -905,6 +913,361 @@ int64_t rt_ffi_free(int64_t p) {
     return 0;
 }
 
+/* ---------------- GUI: minimal immediate-mode single window ----------------
+ * Linux/BSD: X11 via dlopen("libX11.so.6") (no build-time headers needed).
+ * Windows:   user32.dll / gdi32.dll via LoadLibraryA/GetProcAddress.
+ * macOS:     gui_alert via CoreFoundation; no window backend (gui_open -> 0).
+ * No display / unsupported platform: gui_open returns 0, draw calls are no-ops.
+ * Colors are 0xRRGGBB. */
+#if defined(_WIN32)
+#define GUI_PLATFORM 1
+#elif defined(__APPLE__)
+#define GUI_PLATFORM 2
+#else
+#define GUI_PLATFORM 0
+#endif
+
+#if GUI_PLATFORM == 0
+typedef void *(*gui_XOpenDisplay)(const char *);
+typedef unsigned long (*gui_XCreateSimpleWindow)(void *, unsigned long, int, int, unsigned int, unsigned int, unsigned int, unsigned long, unsigned long);
+typedef int (*gui_XSelectInput)(void *, unsigned long, long);
+typedef int (*gui_XMapWindow)(void *, unsigned long);
+typedef int (*gui_XStoreName)(void *, unsigned long, const char *);
+typedef void *(*gui_XCreateGC)(void *, unsigned long, unsigned long, void *);
+typedef int (*gui_XFlush)(void *);
+typedef int (*gui_XPending)(void *);
+typedef int (*gui_XNextEvent)(void *, void *);
+typedef int (*gui_XDefaultScreen)(void *);
+typedef unsigned long (*gui_XRootWindow)(void *, int);
+typedef unsigned long (*gui_XBlackPixel)(void *, int);
+typedef unsigned long (*gui_XWhitePixel)(void *, int);
+typedef int (*gui_XSetForeground)(void *, void *, unsigned long);
+typedef int (*gui_XFillRectangle)(void *, unsigned long, void *, int, int, unsigned int, unsigned int);
+typedef int (*gui_XDrawString)(void *, unsigned long, void *, int, int, const char *, int);
+typedef int (*gui_XDestroyWindow)(void *, unsigned long);
+typedef int (*gui_XFreeGC)(void *, void *);
+typedef int (*gui_XCloseDisplay)(void *);
+static void *g_x11 = 0, *g_xdpy = 0;
+static unsigned long g_xwin = 0, g_xgc = 0;
+static int g_xw = 0, g_xh = 0;
+static gui_XOpenDisplay p_XOpenDisplay;
+static gui_XCreateSimpleWindow p_XCreateSimpleWindow;
+static gui_XSelectInput p_XSelectInput;
+static gui_XMapWindow p_XMapWindow;
+static gui_XStoreName p_XStoreName;
+static gui_XCreateGC p_XCreateGC;
+static gui_XFlush p_XFlush;
+static gui_XPending p_XPending;
+static gui_XNextEvent p_XNextEvent;
+static gui_XDefaultScreen p_XDefaultScreen;
+static gui_XRootWindow p_XRootWindow;
+static gui_XBlackPixel p_XBlackPixel;
+static gui_XWhitePixel p_XWhitePixel;
+static gui_XSetForeground p_XSetForeground;
+static gui_XFillRectangle p_XFillRectangle;
+static gui_XDrawString p_XDrawString;
+static gui_XDestroyWindow p_XDestroyWindow;
+static gui_XFreeGC p_XFreeGC;
+static gui_XCloseDisplay p_XCloseDisplay;
+
+static int gui_x11_load(void) {
+    if (g_x11) return 1;
+    void *h = dlopen("libX11.so.6", 2 | 0x100);
+    if (!h) h = dlopen("libX11.so", 2 | 0x100);
+    if (!h) return 0;
+#define GX(var, name) *(void **)(&var) = dlsym(h, name)
+    GX(p_XOpenDisplay, "XOpenDisplay");
+    GX(p_XCreateSimpleWindow, "XCreateSimpleWindow");
+    GX(p_XSelectInput, "XSelectInput");
+    GX(p_XMapWindow, "XMapWindow");
+    GX(p_XStoreName, "XStoreName");
+    GX(p_XCreateGC, "XCreateGC");
+    GX(p_XFlush, "XFlush");
+    GX(p_XPending, "XPending");
+    GX(p_XNextEvent, "XNextEvent");
+    GX(p_XDefaultScreen, "XDefaultScreen");
+    GX(p_XRootWindow, "XRootWindow");
+    GX(p_XBlackPixel, "XBlackPixel");
+    GX(p_XWhitePixel, "XWhitePixel");
+    GX(p_XSetForeground, "XSetForeground");
+    GX(p_XFillRectangle, "XFillRectangle");
+    GX(p_XDrawString, "XDrawString");
+    GX(p_XDestroyWindow, "XDestroyWindow");
+    GX(p_XFreeGC, "XFreeGC");
+    GX(p_XCloseDisplay, "XCloseDisplay");
+#undef GX
+    if (!p_XOpenDisplay || !p_XCreateSimpleWindow || !p_XFlush || !p_XPending || !p_XNextEvent ||
+        !p_XDefaultScreen || !p_XRootWindow || !p_XBlackPixel || !p_XWhitePixel ||
+        !p_XSetForeground || !p_XFillRectangle || !p_XDrawString || !p_XCreateGC ||
+        !p_XMapWindow || !p_XSelectInput || !p_XStoreName || !p_XDestroyWindow ||
+        !p_XFreeGC || !p_XCloseDisplay) { g_x11 = 0; return 0; }
+    g_x11 = h;
+    return 1;
+}
+#elif GUI_PLATFORM == 1
+extern void *LoadLibraryA(const char *);
+extern void *GetProcAddress(void *, const char *);
+typedef void *(*gui_w_RegisterClassA)(const void *);
+typedef void *(*gui_w_CreateWindowExA)(uint32_t, const char *, const char *, uint32_t, int, int, int, int, void *, void *, void *, void *);
+typedef int (*gui_w_ShowWindow)(void *, int);
+typedef int (*gui_w_UpdateWindow)(void *);
+typedef int (*gui_w_PeekMessageA)(void *, void *, uint32_t, uint32_t, uint32_t);
+typedef int (*gui_w_TranslateMessage)(const void *);
+typedef long long (*gui_w_DispatchMessageA)(const void *);
+typedef long long (*gui_w_DefWindowProcA)(void *, uint32_t, unsigned long long, long long);
+typedef void *(*gui_w_GetDC)(void *);
+typedef int (*gui_w_ReleaseDC)(void *, void *);
+typedef int (*gui_w_GetClientRect)(void *, void *);
+typedef int (*gui_w_FillRect)(void *, const void *, void *);
+typedef int (*gui_w_TextOutA)(void *, int, int, const char *, int);
+typedef uint32_t (*gui_w_SetTextColor)(void *, uint32_t);
+typedef int (*gui_w_SetBkMode)(void *, int);
+typedef uint32_t (*gui_w_CreateSolidBrush)(uint32_t);
+typedef int (*gui_w_DeleteObject)(void *);
+typedef int (*gui_w_MessageBoxA)(void *, const char *, const char *, uint32_t);
+static void *g_win_user = 0, *g_win_gdi = 0, *g_whwnd = 0;
+static int g_ww = 0, g_wh = 0;
+static gui_w_RegisterClassA p_RegisterClassA;
+static gui_w_CreateWindowExA p_CreateWindowExA;
+static gui_w_ShowWindow p_ShowWindow;
+static gui_w_UpdateWindow p_UpdateWindow;
+static gui_w_PeekMessageA p_PeekMessageA;
+static gui_w_TranslateMessage p_TranslateMessage;
+static gui_w_DispatchMessageA p_DispatchMessageA;
+static gui_w_DefWindowProcA p_DefWindowProcA;
+static gui_w_GetDC p_GetDC;
+static gui_w_ReleaseDC p_ReleaseDC;
+static gui_w_GetClientRect p_GetClientRect;
+static gui_w_FillRect p_FillRect;
+static gui_w_TextOutA p_TextOutA;
+static gui_w_SetTextColor p_SetTextColor;
+static gui_w_SetBkMode p_SetBkMode;
+static gui_w_CreateSolidBrush p_CreateSolidBrush;
+static gui_w_DeleteObject p_DeleteObject;
+static gui_w_MessageBoxA p_MessageBoxA;
+
+typedef struct { uint32_t style; void *wndproc; int cbClsExtra; int cbWndExtra; void *hInstance;
+                 void *hIcon; void *hCursor; void *hbrBackground; const char *menu; const char *cls; } gui_WNDCLASSA;
+typedef struct { int left, top, right, bottom; } gui_RECT;
+
+static long long gui_win_proc(void *hwnd, uint32_t msg, unsigned long long wp, long long lp) {
+    return p_DefWindowProcA(hwnd, msg, wp, lp);
+}
+static int gui_win_load(void) {
+    if (g_win_user) return 1;
+    void *u = LoadLibraryA("user32.dll");
+    void *g = LoadLibraryA("gdi32.dll");
+    if (!u || !g) return 0;
+#define GW(var, name) *(void **)(&var) = GetProcAddress(u, name)
+    GW(p_RegisterClassA, "RegisterClassA");
+    GW(p_CreateWindowExA, "CreateWindowExA");
+    GW(p_ShowWindow, "ShowWindow");
+    GW(p_UpdateWindow, "UpdateWindow");
+    GW(p_PeekMessageA, "PeekMessageA");
+    GW(p_TranslateMessage, "TranslateMessage");
+    GW(p_DispatchMessageA, "DispatchMessageA");
+    GW(p_DefWindowProcA, "DefWindowProcA");
+    GW(p_GetDC, "GetDC");
+    GW(p_ReleaseDC, "ReleaseDC");
+    GW(p_GetClientRect, "GetClientRect");
+    GW(p_MessageBoxA, "MessageBoxA");
+    GW(p_SetTextColor, "SetTextColor");
+    GW(p_SetBkMode, "SetBkMode");
+#undef GW
+#define GG(var, name) *(void **)(&var) = GetProcAddress(g, name)
+    GG(p_FillRect, "FillRect");
+    GG(p_TextOutA, "TextOutA");
+    GG(p_CreateSolidBrush, "CreateSolidBrush");
+    GG(p_DeleteObject, "DeleteObject");
+#undef GG
+    if (!p_RegisterClassA || !p_CreateWindowExA || !p_ShowWindow || !p_UpdateWindow ||
+        !p_PeekMessageA || !p_TranslateMessage || !p_DispatchMessageA || !p_DefWindowProcA ||
+        !p_GetDC || !p_ReleaseDC || !p_GetClientRect || !p_FillRect || !p_TextOutA ||
+        !p_SetTextColor || !p_SetBkMode || !p_CreateSolidBrush || !p_DeleteObject || !p_MessageBoxA) return 0;
+    g_win_user = u; g_win_gdi = g;
+    return 1;
+}
+#endif
+
+int64_t rt_gui_open(int64_t titleh, int64_t w, int64_t h) {
+    const char *title = sdata(titleh);
+    if (w <= 0) w = 320;
+    if (h <= 0) h = 240;
+#if GUI_PLATFORM == 0
+    if (!gui_x11_load()) return 0;
+    void *dpy = p_XOpenDisplay(0);
+    if (!dpy) return 0;
+    int scr = p_XDefaultScreen(dpy);
+    unsigned long root = p_XRootWindow(dpy, scr);
+    unsigned long win = p_XCreateSimpleWindow(dpy, root, 0, 0, (unsigned)w, (unsigned)h, 1,
+                                             p_XBlackPixel(dpy, scr), p_XWhitePixel(dpy, scr));
+    if (!win) { p_XCloseDisplay(dpy); return 0; }
+    g_xdpy = dpy; g_xwin = win; g_xw = (int)w; g_xh = (int)h;
+    p_XSelectInput(dpy, win, (long)((1L << 15) | (1L << 17) | (1L << 2))); /* Exposure | StructureNotify | KeyPress */
+    p_XStoreName(dpy, win, title);
+    g_xgc = (unsigned long)(intptr_t)p_XCreateGC(dpy, win, 0, 0);
+    p_XMapWindow(dpy, win);
+    p_XFlush(dpy);
+    return 1;
+#elif GUI_PLATFORM == 1
+    if (!gui_win_load()) return 0;
+    if (g_whwnd) return 1;
+    static const char *cls = "CyanWindowClass";
+    gui_WNDCLASSA wc;
+    memset(&wc, 0, sizeof(wc));
+    wc.style = 3; /* CS_HREDRAW | CS_VREDRAW */
+    wc.wndproc = (void *)gui_win_proc;
+    wc.cls = cls;
+    p_RegisterClassA(&wc);
+    void *hw = p_CreateWindowExA(0, cls, title, 0x00CF0000u /* WS_OVERLAPPEDWINDOW */,
+                                 100, 100, (int)w, (int)h, 0, 0, 0, 0);
+    if (!hw) return 0;
+    g_whwnd = hw; g_ww = (int)w; g_wh = (int)h;
+    p_ShowWindow(hw, 5); /* SW_SHOW */
+    p_UpdateWindow(hw);
+    return 1;
+#else
+    (void)title;
+    return 0;
+#endif
+}
+int64_t rt_gui_close(void) {
+#if GUI_PLATFORM == 0
+    if (g_xdpy) {
+        if (g_xgc) p_XFreeGC(g_xdpy, (void *)(intptr_t)g_xgc);
+        if (g_xwin) p_XDestroyWindow(g_xdpy, g_xwin);
+        p_XCloseDisplay(g_xdpy);
+    }
+    g_xdpy = 0; g_xwin = 0; g_xgc = 0;
+#elif GUI_PLATFORM == 1
+    g_whwnd = 0;
+#endif
+    return 0;
+}
+int64_t rt_gui_flush(void) {
+#if GUI_PLATFORM == 0
+    if (g_xdpy) { p_XFlush(g_xdpy); return 0; }
+#endif
+    return 0;
+}
+int64_t rt_gui_poll(void) {
+#if GUI_PLATFORM == 0
+    if (!g_xdpy) return 0;
+    int closed = 0;
+    while (p_XPending(g_xdpy) > 0) {
+        char ev[256];
+        memset(ev, 0, sizeof(ev));
+        p_XNextEvent(g_xdpy, ev);
+        int type = *(int *)ev;
+        if (type == 17) closed = 1; /* DestroyNotify */
+    }
+    return closed;
+#elif GUI_PLATFORM == 1
+    if (!g_whwnd) return 0;
+    int closed = 0;
+    unsigned char msg[96];
+    while (p_PeekMessageA(msg, 0, 0, 0, 1 /* PM_REMOVE */)) {
+        uint32_t m = *(uint32_t *)(msg + 8);
+        if (m == 0x0010 || m == 0x0002) closed = 1; /* WM_CLOSE / WM_DESTROY */
+        p_TranslateMessage(msg);
+        p_DispatchMessageA(msg);
+    }
+    return closed;
+#else
+    return 0;
+#endif
+}
+static int64_t gui_fill(int x, int y, int w, int h, int64_t color) {
+#if GUI_PLATFORM == 0
+    if (!g_xdpy || !g_xwin) return 0;
+    p_XSetForeground(g_xdpy, (void *)(intptr_t)g_xgc, (unsigned long)color);
+    p_XFillRectangle(g_xdpy, g_xwin, (void *)(intptr_t)g_xgc, x, y, (unsigned)w, (unsigned)h);
+    return 0;
+#elif GUI_PLATFORM == 1
+    if (!g_whwnd) return 0;
+    void *dc = p_GetDC(g_whwnd);
+    if (!dc) return 0;
+    gui_RECT r; r.left = x; r.top = y; r.right = x + w; r.bottom = y + h;
+    void *br = (void *)(intptr_t)p_CreateSolidBrush((uint32_t)color);
+    p_FillRect(dc, &r, br);
+    p_DeleteObject(br);
+    p_ReleaseDC(g_whwnd, dc);
+    return 0;
+#else
+    (void)x; (void)y; (void)w; (void)h; (void)color;
+    return 0;
+#endif
+}
+int64_t rt_gui_clear(int64_t color) {
+#if GUI_PLATFORM == 0
+    if (!g_xdpy) return 0;
+    return gui_fill(0, 0, g_xw, g_xh, color);
+#elif GUI_PLATFORM == 1
+    if (!g_whwnd) return 0;
+    void *dc = p_GetDC(g_whwnd);
+    if (!dc) return 0;
+    gui_RECT r; r.left = 0; r.top = 0; r.right = g_ww; r.bottom = g_wh;
+    p_GetClientRect(g_whwnd, &r);
+    void *br = (void *)(intptr_t)p_CreateSolidBrush((uint32_t)color);
+    p_FillRect(dc, &r, br);
+    p_DeleteObject(br);
+    p_ReleaseDC(g_whwnd, dc);
+    return 0;
+#else
+    (void)color;
+    return 0;
+#endif
+}
+int64_t rt_gui_rect(int64_t x, int64_t y, int64_t w, int64_t h, int64_t color) {
+    return gui_fill((int)x, (int)y, (int)w, (int)h, color);
+}
+int64_t rt_gui_text(int64_t x, int64_t y, int64_t sh, int64_t color) {
+    const char *s = sdata(sh);
+#if GUI_PLATFORM == 0
+    if (!g_xdpy || !g_xwin) return 0;
+    p_XSetForeground(g_xdpy, (void *)(intptr_t)g_xgc, (unsigned long)color);
+    p_XDrawString(g_xdpy, g_xwin, (void *)(intptr_t)g_xgc, (int)x, (int)y, s, (int)strlen(s));
+    return 0;
+#elif GUI_PLATFORM == 1
+    if (!g_whwnd) return 0;
+    void *dc = p_GetDC(g_whwnd);
+    if (!dc) return 0;
+    p_SetBkMode(dc, 1 /* TRANSPARENT */);
+    p_SetTextColor(dc, (uint32_t)color);
+    p_TextOutA(dc, (int)x, (int)y, s, (int)strlen(s));
+    p_ReleaseDC(g_whwnd, dc);
+    return 0;
+#else
+    (void)x; (void)y; (void)s; (void)color;
+    return 0;
+#endif
+}
+int64_t rt_gui_alert(int64_t titleh, int64_t msgh) {
+    const char *title = sdata(titleh);
+    const char *msg = sdata(msgh);
+#if GUI_PLATFORM == 1
+    if (!gui_win_load()) return 0;
+    p_MessageBoxA(0, msg, title, 0);
+    return 1;
+#elif GUI_PLATFORM == 2
+    void *cf = dlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation", 2 | 0x100);
+    if (!cf) return 0;
+    void *(*mk)(void *, const char *, uint32_t) = (void *(*)(void *, const char *, uint32_t))dlsym(cf, "CFStringCreateWithCString");
+    long (*alert)(double, unsigned long, void *, void *, void *, void *, void *, void *, void *, void *) =
+        (long (*)(double, unsigned long, void *, void *, void *, void *, void *, void *, void *, void *))dlsym(cf, "CFUserNotificationDisplayAlert");
+    void (*rel)(void *) = (void (*)(void *))dlsym(cf, "CFRelease");
+    if (!mk || !alert || !rel) return 0;
+    void *ts = mk(0, title, 0x08000100u);
+    void *ms = mk(0, msg, 0x08000100u);
+    alert(0.0, 0, 0, 0, 0, ts, ms, 0, 0, 0);
+    rel(ts); rel(ms);
+    return 1;
+#else
+    (void)title; (void)msg;
+    return 0;
+#endif
+}
+
 int64_t cyanrt_native(int idx, const int64_t *a, int argc) {
     (void)argc;
     switch (idx) {
@@ -1039,6 +1402,14 @@ int64_t cyanrt_native(int idx, const int64_t *a, int argc) {
     case NAT_FFI_FROM_CSTR: return rt_ffi_from_cstr(a[0]);
     case NAT_FFI_FREE: return rt_ffi_free(a[0]);
     case NAT_FFI_CALL_I32: return rt_ffi_call_i32(a[0], a[1], a[2], a[3], a[4], a[5], a[6]);
+    case NAT_GUI_OPEN: return rt_gui_open(a[0], a[1], a[2]);
+    case NAT_GUI_CLOSE: return rt_gui_close();
+    case NAT_GUI_POLL: return rt_gui_poll();
+    case NAT_GUI_CLEAR: return rt_gui_clear(a[0]);
+    case NAT_GUI_RECT: return rt_gui_rect(a[0], a[1], a[2], a[3], a[4]);
+    case NAT_GUI_TEXT: return rt_gui_text(a[0], a[1], a[2], a[3]);
+    case NAT_GUI_FLUSH: return rt_gui_flush();
+    case NAT_GUI_ALERT: return rt_gui_alert(a[0], a[1]);
     case NAT_FILE_APPEND: {
         const char *path = sdata(a[0]);
         FILE *f = fopen(path, "ab");

@@ -99,7 +99,15 @@ enum {
     NAT_FFI_FROM_CSTR = 88,/* ffi_from_cstr(p)        -> string (copies strlen bytes; NULL -> "") */
     NAT_FFI_FREE = 89,    /* ffi_free(p)              -> 0 */
     NAT_FFI_CALL_I32 = 90,/* ffi_call_i32(fn,a0..a5)  -> int (C fn returning 32-bit int, sign-extended) */
-    NAT_COUNT = 91
+    NAT_GUI_OPEN = 91,    /* gui_open(title, w, h)    -> int (1 ok / 0 no display or unsupported) */
+    NAT_GUI_CLOSE = 92,   /* gui_close()              -> 0 */
+    NAT_GUI_POLL = 93,    /* gui_poll()               -> int (1 if window was closed) */
+    NAT_GUI_CLEAR = 94,   /* gui_clear(color)         -> 0 */
+    NAT_GUI_RECT = 95,    /* gui_rect(x, y, w, h, color) -> 0 */
+    NAT_GUI_TEXT = 96,    /* gui_text(x, y, str, color)  -> 0 */
+    NAT_GUI_FLUSH = 97,   /* gui_flush()              -> 0 */
+    NAT_GUI_ALERT = 98,   /* gui_alert(title, msg)    -> int (1 ok / 0 unsupported) */
+    NAT_COUNT = 99
 };
 
 /* Arity of each native, indexed by NAT_*. */

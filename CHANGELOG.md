@@ -1,5 +1,25 @@
 # Changelog
 
+## v2.3.0
+
+跨平台 GUI 适配（"能写软件"档第六步）：最小即时模式单窗口 API。
+
+### 语言 / 内建
+- `gui_open(title, w, h)` → 1 成功 / 0 无显示或不支持；`gui_close()`；`gui_poll()`（处理事件，用户关窗返回 1）；`gui_flush()`。
+- `gui_clear(color)`、`gui_rect(x, y, w, h, color)`、`gui_text(x, y, s, color)`：以 0xRRGGBB 颜色绘制。
+- `gui_alert(title, msg)`：原生消息框（Windows `MessageBoxA`；macOS `CFUserNotificationDisplayAlert`；Linux 返回 0）。
+- 无事件回调：即时模式，每帧「clear → 绘制 → flush → poll → sleep_ms」。
+
+### 平台实现（全部在运行时内动态绑定，编译期不需要系统头文件）
+- **Linux/BSD**：`dlopen("libX11.so.6")` + `dlsym` 绑定 `XOpenDisplay/XCreateSimpleWindow/XSelectInput/XMapWindow/XStoreName/XCreateGC/XSetForeground/XFillRectangle/XDrawString/XPending/XNextEvent/XFlush…`（XEvent 只读首字段 `type`，DestroyNotify=17 判定关窗）。X11 完整可用（已在 Xvfb 下验证 VM/JIT/AOT）。
+- **Windows**：`LoadLibraryA("user32.dll"/"gdi32.dll")` + `GetProcAddress` 绑定 `RegisterClassA/CreateWindowExA/ShowWindow/UpdateWindow/PeekMessageA/TranslateMessage/DispatchMessageA/DefWindowProcA/GetDC/ReleaseDC/GetClientRect/FillRect/CreateSolidBrush/DeleteObject/TextOutA/SetTextColor/SetBkMode/MessageBoxA`。自绘 WNDCLASSA/MSG/RECT 结构（x64 布局），WM_CLOSE/WM_DESTROY(0x10/0x02) 判定关窗。**该路径未在本仓库 CI 上运行**（仅 Linux 有 CI）。
+- **macOS**：仅 `gui_alert`（`dlopen` CoreFoundation → `CFStringCreateWithCString` + `CFUserNotificationDisplayAlert`）；窗口后端待补。
+- **Android**：需 JNI，暂未适配。无显示环境 `gui_open` 返回 0，绘制调用安全空操作。
+
+### 字节码（CYB v9）
+- 不新增指令；`NAT_COUNT` 91 → 99：`gui_open(91) gui_close(92) gui_poll(93) gui_clear(94) gui_rect(95) gui_text(96) gui_flush(97) gui_alert(98)`。`CYB_VERSION` 升至 9。
+- 测试：新增 `tests/cases/gui_api.cy`（无显示环境下全 0，三后端一致，79 → 80 项）与示例 `examples/gui_demo.cy`。
+
 ## v2.2.0
 
 FFI（C ABI 动态调用）——"能写软件"档第五步。
