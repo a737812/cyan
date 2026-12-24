@@ -35,7 +35,7 @@ static void emit_cstr(FILE *o, const char *s) {
 static int aot_inst_size(uint8_t op) {
     switch (op) {
     case OP_PUSH: case OP_PUSHS: case OP_GLOAD: case OP_GSTORE:
-    case OP_JMP: case OP_JZ: case OP_JNZ: case OP_CALL: case OP_CALLN: return 5;
+    case OP_JMP: case OP_JZ: case OP_JNZ: case OP_CALL: case OP_CALLN: case OP_CALLI: return 5;
     case OP_LOAD: case OP_STORE: case OP_FGET: case OP_FSET: case OP_ADDR_LOCAL: return 3;
     case OP_ADDR_GLOB: return 5;
     default: return 1;
@@ -98,6 +98,10 @@ static int aot_stack_max(const CybProgram *p, uint32_t fi, int *max_out) {
             int ac = cyanrt_argc[ni];
             need = ac; out = s - ac + 1; break;
         }
+        case OP_CALLI: {
+            uint32_t ac = rd_u32(c + at + 1);
+            need = (int)ac + 1; out = s - (int)ac; break;
+        }
         case OP_RET: case OP_HALT: falls = 0; break;
         case OP_NOP: break;
         default: ok = 0; break;
@@ -150,7 +154,16 @@ static void emit_trapset(FILE *o, CybFunc *fn, uint32_t pc) {
     fprintf(o, "; cyanrt_trap_pc = %u; cyanrt_trap_line = %u;", pc, ln);
 }
 
-static int gen_func(FILE *o, CybProgram *p, uint32_t fi) {
+static uint32_t aot_line_of(const CybFunc *fn, uint32_t pc) {
+    uint32_t ln = 0;
+    for (uint32_t k = 0; k < fn->nlines; k++) {
+        if (fn->line_pc[k] <= pc) ln = fn->line_ln[k];
+        else break;
+    }
+    return ln;
+}
+
+static int gen_func(FILE *o, CybProgram *p, uint32_t fi, const char *srcname, int dbg) {
     CybFunc *fn = &p->funcs[fi];
     const uint8_t *c = fn->code;
     uint32_t n = fn->code_len, pc = 0;
@@ -166,8 +179,13 @@ static int gen_func(FILE *o, CybProgram *p, uint32_t fi) {
     fprintf(o, "  i64 lv[%d]; i64 st[%d]; int sp = 0; (void)p; (void)lv; (void)st; (void)sp;\n", nl, stsz);
     for (int i = 0; i < fn->nparams; i++) fprintf(o, "  lv[%d] = p[%d];\n", i, i);
     fprintf(o, "L%u_0: ;\n", fi);
+    uint32_t dbg_last_ln = 0;
     while (pc < n) {
         uint32_t at = pc;
+        if (dbg && fn->nlines) {
+            uint32_t ln = aot_line_of(fn, at);
+            if (ln && ln != dbg_last_ln) { fprintf(o, "#line %u \"%s\"\n", ln, srcname); dbg_last_ln = ln; }
+        }
         uint8_t op = c[pc++];
         switch (op) {
         case OP_NOP: fprintf(o, "  ;\n"); break;
@@ -272,14 +290,22 @@ static int gen_func(FILE *o, CybProgram *p, uint32_t fi) {
             }
             fprintf(o, "  { ");
             emit_trapset(o, fn, at);
-            fprintf(o, "; i64 _r = cyanrt_native(%u, &st[sp - %d], %d); sp -= %d; st[sp++] = _r; cyanrt_gc_poll(); }\n", ni, ac, ac, ac);
+            fprintf(o, "; i64 _r = cyanrt_native(%u, &st[sp - %d], %d); sp -= %d; st[sp++] = _r; if (cyanrt_gc_pending_flag) cyanrt_gc_poll(); }\n", ni, ac, ac, ac);
+            break;
+        }
+        case OP_CALLI: {
+            if (pc + 4 > n) { fprintf(stderr, "cyanaot: truncated calli\n"); return -1; }
+            uint32_t ac = rd_u32(c + pc); pc += 4;
+            fprintf(o, "  { i64 fi = st[--sp]; if (fi < 0 || fi >= %u || cyan_fntab_argc[fi] != %d) { ", p->nfunc, (int)ac);
+            emit_trapset(o, fn, at);
+            fprintf(o, "; cyanrt_trap(\"indirect call: bad function pointer\"); } i64 _r = cyan_fntab[fi](&st[sp - %d]); sp -= %d; st[sp++] = _r; }\n", (int)ac, (int)ac);
             break;
         }
         case OP_RET: fprintf(o, "  return sp > 0 ? st[--sp] : 0;\n"); break;
         case OP_NEWARR:
             fprintf(o, "  { i64 n_ = st[sp-1]; if (n_ >= 0) st[sp-1] = (i64)(long)rt_newarr(n_); else { ");
             emit_trapset(o, fn, at);
-            fprintf(o, "; st[sp-1] = (i64)(long)rt_newarr(n_); } cyanrt_gc_poll(); }\n");
+            fprintf(o, "; st[sp-1] = (i64)(long)rt_newarr(n_); } if (cyanrt_gc_pending_flag) cyanrt_gc_poll(); }\n");
             break;
         case OP_ALOAD:
             fprintf(o, "  { i64 idx = st[--sp], arr = st[--sp]; const i64 *ap = (const i64 *)(long)arr; if (ap && idx >= 0 && idx < ap[-1]) st[sp++] = ap[idx]; else { ");
@@ -292,7 +318,7 @@ static int gen_func(FILE *o, CybProgram *p, uint32_t fi) {
             fprintf(o, "; rt_arr_set(ap, idx, v); } }\n");
             break;
         case OP_ALEN: fprintf(o, "  { i64 arr = st[--sp]; st[sp++] = rt_arr_len((const i64 *)(long)arr); }\n"); break;
-        case OP_NEWOBJ: fprintf(o, "  st[sp-1] = (i64)(long)rt_newobj(st[sp-1]); cyanrt_gc_poll();\n"); break;
+        case OP_NEWOBJ: fprintf(o, "  st[sp-1] = (i64)(long)rt_newobj(st[sp-1]); if (cyanrt_gc_pending_flag) cyanrt_gc_poll();\n"); break;
         case OP_FGET: fprintf(o, "  st[sp-1] = rt_fget(st[sp-1], %u);\n", (unsigned)rd_u16(c + pc)); pc += 2; break;
         case OP_FSET: fprintf(o, "  rt_fset(st[sp-2], %u, st[sp-1]); sp -= 2;\n", (unsigned)rd_u16(c + pc)); pc += 2; break;
         case OP_ADDR_LOCAL: fprintf(o, "  st[sp++] = (i64)(long)&lv[%u];\n", (unsigned)rd_u16(c + pc)); pc += 2; break;
@@ -345,18 +371,24 @@ static int find_in_path(const char *name, char *out, size_t outsz) {
 
 int main(int argc, char **argv) {
     const char *in = NULL, *ou = NULL;
-    int emit_c = 0, keep_c = 0;
+    int emit_c = 0, keep_c = 0, lib_mode = 0, dbg = 0;
+    const char *target = NULL, *hdr_path = NULL, *export_list = NULL;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) ou = argv[++i];
         else if (strcmp(argv[i], "--emit-c") == 0) emit_c = 1;
         else if (strcmp(argv[i], "--keep-c") == 0) keep_c = 1;
+        else if (strcmp(argv[i], "--lib") == 0) lib_mode = 1;
+        else if (strcmp(argv[i], "-g") == 0 || strcmp(argv[i], "--debug") == 0) dbg = 1;
+        else if (strcmp(argv[i], "--target") == 0 && i + 1 < argc) target = argv[++i];
+        else if (strcmp(argv[i], "--header") == 0 && i + 1 < argc) hdr_path = argv[++i];
+        else if (strcmp(argv[i], "--export") == 0 && i + 1 < argc) export_list = argv[++i];
         else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
-            printf("usage: cyanaot <in.cyb> -o <out> [--emit-c] [--keep-c]\n");
+            printf("usage: cyanaot <in.cyb> -o <out> [--emit-c] [--keep-c] [-g] [--lib [--export a,b] [--header f.h]] [--target <triple>]\n");
             return 0;
         } else in = argv[i];
     }
     if (!in || !ou) {
-        fprintf(stderr, "usage: cyanaot <in.cyb> -o <out> [--emit-c] [--keep-c]\n");
+        fprintf(stderr, "usage: cyanaot <in.cyb> -o <out> [--emit-c] [--keep-c] [-g] [--lib [--export a,b] [--header f.h]] [--target <triple>]\n");
         return 2;
     }
     CybProgram p;
@@ -375,7 +407,7 @@ int main(int argc, char **argv) {
     fprintf(o, "extern void cyanrt_gc_set_stack(void *anchor);\n");
     fprintf(o, "extern void cyanrt_gc_set_globals(void *p, unsigned long n);\n");
     fprintf(o, "extern void cyanrt_gc_add_root(const void *p, unsigned long n);\n");
-    fprintf(o, "extern void cyanrt_gc_poll(void);\n");
+    fprintf(o, "extern void cyanrt_gc_poll(void);\nextern int cyanrt_gc_pending_flag;\n");
     fprintf(o, "extern i64 cyanrt_native(int idx, const i64 *args, int argc);\n");
     fprintf(o, "extern void cyanrt_trap(const char *msg);\n");
     fprintf(o, "extern const char *cyanrt_trap_func; extern long cyanrt_trap_pc; extern long cyanrt_trap_line;\n");
@@ -408,8 +440,18 @@ int main(int argc, char **argv) {
     fprintf(o, "};\n");
     fprintf(o, "static i64 G[%u];\n", p.nglob ? p.nglob : 1);
     for (uint32_t f = 0; f < p.nfunc; f++) fprintf(o, "static i64 fn_%u(const i64 *p);\n", f);
+    fprintf(o, "static i64 (*const cyan_fntab[%u])(const i64 *) = {", p.nfunc ? p.nfunc : 1);
+    for (uint32_t f = 0; f < p.nfunc; f++) fprintf(o, "%sfn_%u", f ? ", " : "", f);
+    if (!p.nfunc) fprintf(o, "0");
+    fprintf(o, "};\nstatic const int cyan_fntab_argc[%u] = {", p.nfunc ? p.nfunc : 1);
+    for (uint32_t f = 0; f < p.nfunc; f++) fprintf(o, "%s%u", f ? ", " : "", (unsigned)p.funcs[f].nparams);
+    if (!p.nfunc) fprintf(o, "0");
+    fprintf(o, "};\n");
+    char srcname[300];
+    snprintf(srcname, sizeof(srcname), "%s", in);
+    { size_t L = strlen(srcname); if (L > 4 && strcmp(srcname + L - 4, ".cyb") == 0) memcpy(srcname + L - 4, ".cy\0", 4); }
     for (uint32_t f = 0; f < p.nfunc; f++) {
-        if (gen_func(o, &p, f) < 0) { fclose(o); if (!emit_c) unlink(cpath); return 1; }
+        if (gen_func(o, &p, f, srcname, dbg) < 0) { fclose(o); if (!emit_c) unlink(cpath); return 1; }
     }
     for (uint32_t f = 0; f < p.nfunc; f++) {
         fprintf(o, "static i64 fn_%u(const i64 *p) {\n  if (__cyan_depth >= __CYAN_MAX_DEPTH) { cyanrt_trap_func = ", f);
@@ -417,15 +459,83 @@ int main(int argc, char **argv) {
         fprintf(o, "; cyanrt_trap_pc = -1; cyanrt_trap_line = -1; cyanrt_trap(\"stack overflow (recursion too deep)\"); }\n"
                    "  __cyan_depth++;\n  i64 r = fnbody_%u(p);\n  __cyan_depth--;\n  return r;\n}\n", f);
     }
-    fprintf(o, "int main(int argc, char **argv) {\n  static i64 dummy[1];\n"
-               "  for (u32 i = 0; i < %u; i++) K[i] = (const char *)(long)rt_str_from_literal(K[i]);\n"
-               "  cyanrt_init(argc - 1, argv + 1);\n"
-               "  cyanrt_gc_set_stack(&argc);\n"
-               "  cyanrt_gc_set_globals(G, %u);\n"
-               "  cyanrt_gc_add_root(K, %u);\n"
-               "  i64 r = fn_%u(dummy);\n  (void)K; (void)G;\n  return (int)(r & 0xff);\n}\n",
-            p.nconst, p.nglob, p.nconst, p.entry);
+    if (lib_mode) {
+        fprintf(o, "static int __cyan_lib_inited;\nstatic i64 __cyan_lib_anchor;\n"
+                   "void cyan_lib_init(void) {\n  static i64 dummy[1];\n"
+                   "  if (__cyan_lib_inited) return;\n  __cyan_lib_inited = 1;\n"
+                   "  for (u32 i = 0; i < %u; i++) K[i] = (const char *)(long)rt_str_from_literal(K[i]);\n"
+                   "  cyanrt_init(0, 0);\n  cyanrt_gc_set_stack(&__cyan_lib_anchor);\n"
+                   "  cyanrt_gc_set_globals(G, %u);\n  cyanrt_gc_add_root(K, %u);\n"
+                   "  (void)fn_%u(dummy);\n}\n",
+                p.nconst, p.nglob, p.nconst, p.entry);
+    } else {
+        fprintf(o, "int main(int argc, char **argv) {\n  static i64 dummy[1];\n"
+                   "  for (u32 i = 0; i < %u; i++) K[i] = (const char *)(long)rt_str_from_literal(K[i]);\n"
+                   "  cyanrt_init(argc - 1, argv + 1);\n"
+                   "  cyanrt_gc_set_stack(&argc);\n"
+                   "  cyanrt_gc_set_globals(G, %u);\n"
+                   "  cyanrt_gc_add_root(K, %u);\n"
+                   "  i64 r = fn_%u(dummy);\n  (void)K; (void)G;\n  return (int)(r & 0xff);\n}\n",
+                p.nconst, p.nglob, p.nconst, p.entry);
+    }
+    /* exported C ABI wrappers for --lib */
+    char expnames[64][64];
+    int nexp = 0;
+    if (lib_mode) {
+        if (export_list) {
+            char buf[2048];
+            snprintf(buf, sizeof(buf), "%s", export_list);
+            char *save = NULL;
+            for (char *tok = strtok_r(buf, ", ", &save); tok && nexp < 64; tok = strtok_r(NULL, ", ", &save))
+                snprintf(expnames[nexp++], 64, "%s", tok);
+        } else {
+            for (uint32_t f = 0; f < p.nfunc && nexp < 64; f++) {
+                const char *nm = p.funcs[f].name;
+                if (strcmp(nm, "main") == 0 || strcmp(nm, "__init__") == 0) continue;
+                snprintf(expnames[nexp++], 64, "%s", nm);
+            }
+        }
+    }
+    for (int e = 0; e < nexp; e++) {
+        int f = -1;
+        for (uint32_t k = 0; k < p.nfunc; k++) if (strcmp(p.funcs[k].name, expnames[e]) == 0) { f = (int)k; break; }
+        if (f < 0) { fprintf(stderr, "cyanaot: exported function '%s' not found\n", expnames[e]); fclose(o); if (!emit_c) unlink(cpath); return 1; }
+        /* C identifier: non-alnum -> '_' */
+        char cid[128]; int ci = 0;
+        cid[ci++] = 'c'; cid[ci++] = 'y'; cid[ci++] = 'a'; cid[ci++] = 'n'; cid[ci++] = '_';
+        for (const char *q = expnames[e]; *q && ci < 120; q++) cid[ci++] = ( (*q >= 'a' && *q <= 'z') || (*q >= 'A' && *q <= 'Z') || (*q >= '0' && *q <= '9') || *q == '_' ) ? *q : '_';
+        cid[ci] = 0;
+        int np = p.funcs[f].nparams;
+        fprintf(o, "i64 %s(", cid);
+        if (np == 0) fprintf(o, "void");
+        for (int a = 0; a < np && a < 16; a++) fprintf(o, "%si64 a%d", a ? ", " : "", a);
+        fprintf(o, ") {\n  cyan_lib_init();\n  i64 args[%d];\n", np > 0 ? np : 1);
+        for (int a = 0; a < np && a < 16; a++) fprintf(o, "  args[%d] = a%d;\n", a, a);
+        fprintf(o, "  return fn_%d(args);\n}\n", f);
+    }
     fclose(o);
+    if (lib_mode && hdr_path) {
+        FILE *hf = fopen(hdr_path, "w");
+        if (!hf) { fprintf(stderr, "cyanaot: cannot write header %s\n", hdr_path); if (!emit_c) unlink(cpath); return 1; }
+        fprintf(hf, "/* generated by cyanaot --lib from %s */\n#ifndef CYAN_LIB_H\n#define CYAN_LIB_H\n#include <stdint.h>\n#ifdef __cplusplus\nextern \"C\" {\n#endif\n", in);
+        fprintf(hf, "void cyan_lib_init(void);\n");
+        for (int e = 0; e < nexp; e++) {
+            int f = -1;
+            for (uint32_t k = 0; k < p.nfunc; k++) if (strcmp(p.funcs[k].name, expnames[e]) == 0) { f = (int)k; break; }
+            if (f < 0) continue;
+            char cid[128]; int ci = 0;
+            cid[ci++] = 'c'; cid[ci++] = 'y'; cid[ci++] = 'a'; cid[ci++] = 'n'; cid[ci++] = '_';
+            for (const char *q = expnames[e]; *q && ci < 120; q++) cid[ci++] = ( (*q >= 'a' && *q <= 'z') || (*q >= 'A' && *q <= 'Z') || (*q >= '0' && *q <= '9') || *q == '_' ) ? *q : '_';
+            cid[ci] = 0;
+            int np = p.funcs[f].nparams;
+            fprintf(hf, "int64_t %s(", cid);
+            if (np == 0) fprintf(hf, "void");
+            for (int a = 0; a < np && a < 16; a++) fprintf(hf, "%sint64_t a%d", a ? ", " : "", a);
+            fprintf(hf, "); /* %s */\n", expnames[e]);
+        }
+        fprintf(hf, "#ifdef __cplusplus\n}\n#endif\n#endif\n");
+        fclose(hf);
+    }
     if (emit_c) { printf("cyanaot: emitted C to %s\n", ou); return 0; }
 
     /* Materialise the embedded runtime sources in a private temp directory. */
@@ -466,9 +576,22 @@ int main(int argc, char **argv) {
         unlink(cpath);
         return 1;
     }
-    char *args[16];
+    /* --target: pick the cross compiler when the target differs from the host */
+    if (target && *target) {
+        char tc[128];
+        snprintf(tc, sizeof(tc), "%s-gcc", target);
+        if (find_in_path(tc, cc, sizeof(cc))) is_tcc = (strstr(cc, "tcc") != NULL);
+        else {
+            fprintf(stderr, "cyanaot: cross compiler '%s' not found for --target %s\n", tc, target);
+            unlink(cpath);
+            return 1;
+        }
+    }
+    char *args[24];
     int ai = 0;
     args[ai++] = cc;
+    if (lib_mode) { args[ai++] = "-shared"; args[ai++] = "-fPIC"; }
+    if (dbg) args[ai++] = "-g";
     if (!is_tcc) {
         const char *opt = getenv("CYAN_AOT_OPT");
         if (opt && *opt) {

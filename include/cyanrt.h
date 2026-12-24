@@ -111,11 +111,20 @@ enum {
     NAT_FORMAT = 100,     /* format(fmt, tag/value list) -> string (%d %s %f %g %x %c %%) */
     NAT_STR_SET = 101,    /* s[i] = c: returns (possibly copied) string handle */
     NAT_FFI_INVOKE = 102, /* ffi_invoke(fn, args_list, want_double) -> int/double bits (mixed ints+doubles, variadic) */
-    NAT_COUNT = 103
+    NAT_MAP_NEW = 103,    /* map_new() -> map handle */
+    NAT_MAP_SET = 104,    /* map_set(m, key, val) -> 1 (previous value in *? just 1) */
+    NAT_MAP_GET = 105,    /* map_get(m, key) -> value or 0 */
+    NAT_MAP_HAS = 106,    /* map_has(m, key) -> 1/0 */
+    NAT_MAP_DEL = 107,    /* map_del(m, key) -> 1 if removed, 0 otherwise */
+    NAT_MAP_LEN = 108,    /* map_len(m) -> size */
+    NAT_MAP_KEYS = 109,   /* map_keys(m) -> list of string handles */
+    NAT_MAP_CLEAR = 110,  /* map_clear(m) -> 0 */
+    NAT_COUNT = 111
 };
 
 /* Arity of each native, indexed by NAT_*. */
 extern const unsigned char cyanrt_argc[NAT_COUNT];
+extern int cyanrt_gc_pending_flag; /* nonzero when a GC is pending (cheap poll guard) */
 
 /* Struct objects (flat: nfields 64-bit slots, length stored at [-1]) and raw pointers. */
 int64_t *rt_newobj(int64_t nfields);

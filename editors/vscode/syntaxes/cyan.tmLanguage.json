@@ -1,0 +1,57 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Cyan",
+  "scopeName": "source.cyan",
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#strings" },
+    { "include": "#numbers" },
+    { "include": "#keywords" },
+    { "include": "#types" },
+    { "include": "#functions" },
+    { "include": "#preprocessor" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        { "name": "comment.line.double-slash.cyan", "match": "//.*$" },
+        { "name": "comment.block.cyan", "begin": "/\\*", "end": "\\*/" }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        { "name": "string.quoted.double.cyan", "begin": "\"", "end": "\"", "patterns": [
+          { "name": "constant.character.escape.cyan", "match": "\\\\." }
+        ]}
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        { "name": "constant.numeric.hex.cyan", "match": "\\b0[xX][0-9a-fA-F_]+\\b" },
+        { "name": "constant.numeric.float.cyan", "match": "\\b[0-9][0-9_]*\\.[0-9_]*(e[+-]?[0-9]+)?\\b" },
+        { "name": "constant.numeric.integer.cyan", "match": "\\b[0-9][0-9_]*\\b" }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        { "name": "keyword.control.cyan", "match": "\\b(if|else|while|for|return|break|continue|switch|case|default|try|catch|throw)\\b" },
+        { "name": "keyword.other.cyan", "match": "\\b(struct|enum|const|static|namespace|true|false)\\b" }
+      ]
+    },
+    "types": {
+      "patterns": [
+        { "name": "storage.type.cyan", "match": "\\b(int|double|string|strings|list|map|bool|void|fnptr)\\b" }
+      ]
+    },
+    "functions": {
+      "patterns": [
+        { "name": "entity.name.function.cyan", "match": "\\b[A-Za-z_][A-Za-z0-9_]*(?=\\s*\\()" }
+      ]
+    },
+    "preprocessor": {
+      "patterns": [
+        { "name": "meta.preprocessor.cyan", "match": "^\\s*#\\s*[A-Za-z_]+.*$" }
+      ]
+    }
+  }
+}

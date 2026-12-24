@@ -1,0 +1,26 @@
+{
+  "name": "cyan-lang",
+  "displayName": "Cyan Language",
+  "description": "Syntax highlighting and language configuration for the Cyan programming language",
+  "version": "2.7.0",
+  "publisher": "cyan-lang",
+  "engines": { "vscode": "^1.75.0" },
+  "categories": ["Programming Languages"],
+  "contributes": {
+    "languages": [
+      {
+        "id": "cyan",
+        "aliases": ["Cyan", "cyan"],
+        "extensions": [".cy"],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "cyan",
+        "scopeName": "source.cyan",
+        "path": "./syntaxes/cyan.tmLanguage.json"
+      }
+    ]
+  }
+}

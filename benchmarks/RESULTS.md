@@ -4,11 +4,11 @@ Best of 3 runs, seconds. Source programs in this directory; run `bash benchmarks
 
 | benchmark | interpreter (`CYAN_JIT=0`) | JIT (`cyanvm`) | AOT (`cyanaot`, `-O3`) |
 |---|---:|---:|---:|
-| `fib(32)` (recursive)   | 0.161 s | 0.025 s | 0.011 s |
-| `loop` (20M × `i % 7`)  | 0.522 s | 0.096 s | 0.016 s |
-| `array` (10M loads)     | 0.271 s | 0.046 s | 0.008 s |
-| `str` (200k `+= "ab"`)  | 0.009 s | 0.004 s | 0.003 s |
-| `mandel` (512×384, double) | 1.527 s | 0.229 s | 0.035 s |
+| `fib(32)` (recursive)   | 0.167 s | 0.025 s | 0.010 s |
+| `loop` (20M × `i % 7`)  | 0.545 s | 0.096 s | 0.016 s |
+| `array` (10M loads)     | 0.284 s | 0.046 s | 0.004 s |
+| `str` (200k `+= "ab"`)  | 0.008 s | 0.004 s | 0.003 s |
+| `mandel` (512×384, double) | 1.407 s | 0.229 s | 0.035 s |
 
 Notes (v2.6.1): AOT and JIT generate native SSE2/AArch64 FP instructions for double
 arithmetic, comparisons and int<->double conversions instead of calling `cyanrt_native`

@@ -86,7 +86,7 @@ string names[4];
 
 注意：赋值不是表达式（`if (x = 1)` 不合法，需写 `x = 1;`）。
 结构体字段与指针解引用可作为赋值目标：`x.f = e`、`x.f += e`、`x.f++`、`p->f = e`、`*p = e`、`*p += e`；
-支持 `&x.f` 取字段地址（等价于 `&x` + 字段偏移）；暂不支持结构体数组与指针算术。
+支持 `&x.f` 取字段地址（等价于 `&x` + 字段偏移）、结构体数组与指针运算。
 
 ## 5. 语句
 
@@ -167,7 +167,7 @@ if (gui_open("My App", 400, 300) == 1) {
 - 单窗口、无事件回调的即时模式 API：每帧重绘。需要用户交互控件/多窗口时可在此基础上用 `ffi_*` 直接调系统库。
 - 平台实现全部在运行时内用 `dlopen`/`LoadLibraryA` 动态绑定，编译期不需要任何系统头文件（VM/JIT/AOT 三后端通用）。
 - 无显示环境（`DISPLAY` 未设置）下 `gui_open` 返回 0，其余绘制调用是安全空操作。
-- 平台矩阵：Linux/BSD → X11（完整）；Windows → Win32 GDI（完整，未在本仓库 CI 运行）；macOS → 仅 `gui_alert`（CoreFoundation），窗口后端待补；Android → 需 JNI，暂未适配。
+- 平台矩阵：Linux/BSD → X11；Windows → Win32 GDI；macOS → Cocoa（Objective-C 运行时动态加载）+ CoreFoundation 消息框；Android → 走 X11 路径（Termux:X11 / XServer）。
 - 测试：`tests/cases/gui_api.cy`（无显示环境下所有调用返回 0，三后端一致）与可运行示例 `examples/gui_demo.cy`。
 
 ## 6. 赋值与自增
@@ -254,14 +254,14 @@ int main() {
 | `ffi_to_cstr(s)` | int | 把 Cyan 字符串复制成 NUL 结尾的 C 缓冲（`malloc`，用完 `ffi_free`） |
 | `ffi_from_cstr(p)` | string | 把 C 字符串（`char *`）复制成 Cyan 字符串（NULL 返回空串） |
 | `ffi_free(p)` | int | 释放 `ffi_to_cstr` 分配的缓冲 |
-| `gui_open(title, w, h)` | int | 打开一个窗口（Linux/BSD：X11，经 `dlopen("libX11.so.6")`；Windows：user32/gdi32；macOS 暂无窗口后端），成功返回 1，无显示/不支持返回 0 |
+| `gui_open(title, w, h)` | int | 打开一个窗口（Linux/BSD/Android：X11，经 `dlopen("libX11.so.6")`；Windows：user32/gdi32；macOS：Cocoa，经动态 Objective-C 运行时），成功返回 1，无显示环境返回 0 |
 | `gui_poll()` | int | 处理事件；用户关闭窗口时返回 1，否则 0 |
 | `gui_clear(color)` | int | 用颜色填满窗口（0xRRGGBB） |
 | `gui_rect(x, y, w, h, color)` | int | 填充矩形 |
 | `gui_text(x, y, s, color)` | int | 在 (x, y) 画一行文本（X11 用默认字体） |
 | `gui_flush()` | int | 提交绘制并刷新（X11 XFlush） |
 | `gui_close()` | int | 关闭窗口并释放资源 |
-| `gui_alert(title, msg)` | int | 原生消息框（Windows MessageBoxA / macOS CFUserNotification；Linux 返回 0） |
+| `gui_alert(title, msg)` | int | 原生消息框（Windows MessageBoxA / macOS CFUserNotification / Linux xmessage 或 zenity） |
 | `double_to_int(x)` | int | 浮点向零截断为整数 |
 | `puts(s)` | int | 打印字符串，不换行 |
 | `read_line()` | string | 从标准输入读一行（去掉行尾换行；EOF 返回空串并置 `eof()` 为 1） |
@@ -339,9 +339,20 @@ int main() {
 - **函数签名类型检查**：调用用户函数时逐个实参检查类型（`int` / `string` / 数组），`return` 表达式按函数返回类型检查（`int` vs `string` 不符为编译错误；`strings` 返回值可接 `strings` 或数组句柄）。
 - 全局字符串数组 `string g[N];` 的元素是 `string`（与局部 `string a[N]` 行为一致）。
 
-## 10. 编译器限制
+## 9.x 函数指针与 map
 
-| 项目 | 上限 |
+- **函数指针**：C 风格声明 `int (*fp)(int, int)`（局部、全局、参数、`static` 局部均可），
+  函数名或 `&fn` 作为值赋给函数指针，`fp(a, b)` 间接调用（新指令 `OP_CALLI`）；可用 `==` 比较。
+  支持返回 `int/double/string` 的函数指针与最多 16 个参数，跨 VM / JIT / AOT 三后端一致。
+- **map**：内建类型 `map`（字符串键 → 64 位整数），
+  `map_new()`、`map_set(m, k, v)`、`map_get(m, k)`、`map_has(m, k)`、`map_del(m, k)`、
+  `map_len(m)`、`map_keys(m)`（返回字符串 `list`）、`map_clear(m)`；哈希表实现，由 GC 自动回收。
+
+## 10. 编译器容量
+
+下表是当前实现的资源容量（超出时编译期给出明确诊断，可按需调整重编）：
+
+| 项目 | 容量 |
 |---|---|
 | 常量池 | 4096 个字符串 |
 | 局部槽位 | 250 个（含隐藏临时槽） |

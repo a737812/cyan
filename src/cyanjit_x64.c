@@ -54,6 +54,7 @@ static int64_t jit_divmod(int64_t a, int64_t b, int64_t mod) {
 }
 
 static int64_t jit_call_slow(JitCtx *ctx, uint32_t fidx, const int64_t *args);
+static int64_t jit_call_indirect(JitCtx *ctx, int64_t fidx, const int64_t *args, int64_t argc);
 
 static int64_t jit_do_native(uint32_t idx, const int64_t *args) {
     if (idx >= NAT_COUNT) return 0;
@@ -93,6 +94,17 @@ static void patch_rel32(Buf *b, size_t pos) {
     memcpy(b->b + pos, &rel, 4);
 }
 
+static void jcc_rel32(Buf *b, uint8_t cc);
+static void call_helper(Buf *b, void *fn);
+static void emit_gc_poll(Buf *b) {
+    mov_r_imm64(b, 11, (uint64_t)(uintptr_t)&cyanrt_gc_pending_flag);
+    eb(b, 0x41); eb(b, 0x83); eb(b, 0x3B); eb(b, 0x00); /* cmp dword [r11], 0 */
+    jcc_rel32(b, 0x84);                                  /* jz skip */
+    size_t skip = b->n - 4;
+    call_helper(b, (void *)cyanrt_gc_poll);
+    int32_t rel = (int32_t)(b->n - (skip + 4));
+    memcpy(b->b + skip, &rel, 4);
+}
 static void call_helper(Buf *b, void *fn) {
     mov_r_imm64(b, 11, (uint64_t)(uintptr_t)fn);
     eb(b, 0x41); eb(b, 0xFF); eb(b, 0xD3);            /* call r11 */
@@ -254,7 +266,7 @@ static uint32_t rd_u32(const uint8_t *c) { return (uint32_t)rd_i32(c); }
 static int inst_size(uint8_t op) {
     switch (op) {
     case OP_PUSH: case OP_PUSHS: case OP_GLOAD: case OP_GSTORE:
-    case OP_JMP: case OP_JZ: case OP_JNZ: case OP_CALL: case OP_CALLN:
+    case OP_JMP: case OP_JZ: case OP_JNZ: case OP_CALL: case OP_CALLN: case OP_CALLI:
         return 5;
     case OP_LOAD: case OP_STORE: case OP_FGET: case OP_FSET: case OP_ADDR_LOCAL:
         return 3;
@@ -272,7 +284,7 @@ static int op_known(uint8_t op) {
     case OP_ADD: case OP_SUB: case OP_MUL: case OP_DIV: case OP_MOD: case OP_NEG:
     case OP_BAND: case OP_BOR: case OP_BNOT: case OP_BXOR: case OP_SHL: case OP_SHR:
     case OP_EQ: case OP_NE: case OP_LT: case OP_LE: case OP_GT: case OP_GE: case OP_LNOT:
-    case OP_JMP: case OP_JZ: case OP_JNZ: case OP_CALL: case OP_CALLN: case OP_RET:
+    case OP_JMP: case OP_JZ: case OP_JNZ: case OP_CALL: case OP_CALLN: case OP_CALLI: case OP_RET:
     case OP_NEWARR: case OP_ALOAD: case OP_ASTORE: case OP_ALEN: case OP_HALT:
     case OP_NEWOBJ: case OP_FGET: case OP_FSET: case OP_ADDR_LOCAL: case OP_ADDR_GLOB:
     case OP_PLOAD: case OP_PSTORE:
@@ -379,6 +391,12 @@ static JitFn compile_func(uint32_t fidx) {
                 uint32_t ac2 = cyanrt_argc[ni2];
                 if (s < (int)ac2) ok = 0;
                 out = s - (int)ac2 + 1;
+                break;
+            }
+            case OP_CALLI: {
+                uint32_t ac2 = rd_u32(c + at + 1);
+                if (s < (int)ac2 + 1) ok = 0;
+                out = s - (int)ac2;
                 break;
             }
             case OP_RET: case OP_HALT: have_succ = 0; nsucc = 0; break;
@@ -679,7 +697,19 @@ static JitFn compile_func(uint32_t fidx) {
             call_helper(&b, (void *)jit_do_native);
             sub_rbx_imm(&b, ac);
             st_store(&b, 0, 0); inc_rbx(&b);
-            call_helper(&b, (void *)cyanrt_gc_poll); /* result already stored; ABI preserves rbx/r12-r14 */
+            emit_gc_poll(&b); /* result already stored; ABI preserves rbx/r12-r14 */
+            break;
+        }
+        case OP_CALLI: {
+            uint32_t ac = rd_u32(c + pc + 1);
+            jit_set_trap_loc(&b, fn, pc);
+            eb(&b, 0x4C); eb(&b, 0x89); eb(&b, 0xE7);     /* mov rdi, r12 (ctx) */
+            st_load(&b, 6, -8);                           /* mov rsi, [st+rbx*8-8] = fi */
+            lea_st(&b, 2, -(int32_t)((ac + 1) * 8));      /* lea rdx, [st + rbx*8 - (ac+1)*8] */
+            eb(&b, 0xB9); e32(&b, ac);                    /* mov ecx, ac */
+            call_helper(&b, (void *)jit_call_indirect);
+            sub_rbx_imm(&b, ac + 1);
+            st_store(&b, 0, 0); inc_rbx(&b);
             break;
         }
         case OP_RET: {
@@ -711,7 +741,7 @@ static JitFn compile_func(uint32_t fidx) {
             patch_jump_here(&b, nok);
             call_helper(&b, (void *)rt_newarr);
             st_store(&b, 0, -8);
-            call_helper(&b, (void *)cyanrt_gc_poll);
+            emit_gc_poll(&b);
             break;
         case OP_ALOAD: {
             st_load(&b, 7, -16);  /* arr */
@@ -762,7 +792,7 @@ static JitFn compile_func(uint32_t fidx) {
             st_load(&b, 7, -8);
             call_helper(&b, (void *)rt_newobj);
             st_store(&b, 0, -8);
-            call_helper(&b, (void *)cyanrt_gc_poll);
+            emit_gc_poll(&b);
             break;
         case OP_FGET: {
             uint32_t fi = rd_u16(c + pc + 1);
@@ -857,6 +887,11 @@ static JitFn get_fn(uint32_t fidx) {
     return f;
 }
 
+static int64_t jit_call_indirect(JitCtx *ctx, int64_t fidx, const int64_t *args, int64_t argc) {
+    if (!g_p || fidx < 0 || (uint64_t)fidx >= g_p->nfunc) cyanrt_trap("indirect call: bad function pointer");
+    if ((int64_t)g_p->funcs[fidx].nparams != argc) cyanrt_trap("indirect call: argument count mismatch");
+    return jit_call_slow(ctx, (uint32_t)fidx, args);
+}
 static int64_t jit_call_slow(JitCtx *ctx, uint32_t fidx, const int64_t *args) {
     if (!g_p || fidx >= g_p->nfunc) { fprintf(stderr, "cyanvm: bad function index %u\n", fidx); return 0; }
     JitFn f = ctx->cache[fidx];

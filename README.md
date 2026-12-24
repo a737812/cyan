@@ -7,6 +7,7 @@
 - `cyanaot` — 提前编译（AOT）：`.cyb` → C → 本机 ELF 可执行文件（内置运行时，单个二进制即可工作）
 - `cyanc` — 编译器：`.cy` → `.cyb`（内建预处理器）
 - `cyanas` — 字节码汇编器：`.cya` → `.cyb`
+- `cypm` — 在线包管理器；`cyanfmt` / `cyanlint` / `cyanrepl` / `cyanlsp` — 格式化、静态检查、REPL、语言服务器
 
 > Cyan 的前身是 Aether Linux 的 Aether-C 运行时（AetherRT）。现已独立成库、独立维护、独立发版，
 > 目标是把这门语言打磨成「小而全、快而稳」的最强 C 子集语言。
@@ -28,10 +29,14 @@ Hello, Cyan!
 - **完整的数据模型**：`int`（64 位）、`string`（共享可变缓冲区，`+=` 原地追加摊还 O(1)、`+` 新建、`str_copy` 独立副本）、
   `strings`（字符串数组）、`int a[N]`、`bool`、`const`（强制只读），全局变量与数组，C 风格数组形参 `int a[]`
 - **结构体数组与 `list` 字段**：`P arr[4];` 元素自动构造、`arr[i].f` 读写；结构体 `list` 字段自动初始化空表；`P b = a;` 赋值按值复制（不再是别名）
-- **图形界面 `gui_*`**：`gui_open/clear/rect/text/flush/poll/close/alert` 单窗口即时模式 API（Linux X11、Windows GDI、macOS alert），运行时动态绑定无需系统头文件，无显示时安全返回 0
+- **图形界面 `gui_*`**：`gui_open/clear/rect/text/flush/poll/close/alert` 单窗口即时模式 API（Linux/BSD/Android X11、Windows GDI、macOS Cocoa 动态 Objective-C 运行时），运行时动态绑定无需系统头文件，无显示时安全返回 0
 - **FFI（C ABI 动态调用）**：`ffi_open`/`ffi_sym`/`ffi_call`/`ffi_call_i32`/`ffi_to_cstr`/`ffi_from_cstr`/`ffi_free`/`ffi_err` —— dlopen 任意共享库，最多 6 个整数/指针实参的 C 函数调用；失败走可恢复错误
 - **语言完备性**：`enum`、`const int` 常量折叠（数组大小/全局初始化/`enum` 值）、数组初始化器（`int a[N]={…}` / `a[]={…}`，支持 int/string/double/struct）、`format("%d-%s %f", …)`、按值嵌套结构体（`a.b.c`）、`static` 局部变量、字符串下标读写 `s[i]=c`、`double` 数组、全局结构体数组、嵌套命名空间与限定全局变量赋值、未使用变量警告
 - **FFI 扩展**：`ffi_invoke` / `ffi_invoke_d` 支持混合 int/指针/string/double 实参（≤6 GP + 8 FP 寄存器）、`double` 返回值和可变参数函数（printf 类）
+- **函数指针**：`int (*fp)(int, int)` / `double (*f)(double)` 声明（局部、全局、参数、`static`），函数名或 `&fn` 赋值，`fp(a, b)` 间接调用（`OP_CALLI`），三后端一致
+- **内建 `map`**：字符串键 → 整数哈希表，`map_new/set/get/has/del/len/keys/clear`，GC 自动管理
+- **导出共享库**：`cyanaot --lib -o libx.so --header x.h` 生成 `.so` 与 C 头文件（`int64_t cyan_<name>(...)`）；`--target` 交叉编译、`-g` DWARF 行号
+- **工具链**：`cyanfmt`（格式化）、`cyanlint`（静态检查）、`cyanrepl`（REPL）、`cyanlsp`（LSP）、`editors/vscode`（语法高亮）、`docs/manual.md`（使用手册）
 - **标准库分层 + 在线包管理器**：`lib/std/`（`std_str` `std_math` `std_list` `std_io` `std_os`，`#include <std.cy>`）、`cypm`（在线注册表 `cyan-packages`、semver 回溯求解、传递依赖、`vendor/lock.json`；`init/pack/add/remove/install/list/search/build/run/index`）
 - **命名空间 `namespace`**：`namespace liba { ... }` 内的函数/结构体/全局变为 `liba::name`，多库同名 `helper` 共存，支持 `liba::Point p;` 限定类型与块内自动解析
 - **可恢复错误处理**：`try { ... } catch (e) { ... }` + `throw(msg)`（立即中止当前函数）；未捕获错误以退出码 1 结束并输出 `cyan: uncaught error: …`；失败的 I/O 调置 pending error，编译器在 try 体内每条语句后插检查跳 catch；`err_get()/err_msg()/err_clear()` 可手动检查；fatal trap（除零/越界/空指针）仍终止程序
@@ -158,8 +163,9 @@ src/        cyanc.c cyanvm.c cyanrt.c cyanjit_x64.c cyanjit_arm64.c cyanaot.c cy
 lib/std/    标准库（str/math/list/io/os + std.cy 伞文件）
 tests/      run_tests.sh + cases/*.cy（含期望输出）+ errors/*.cy（诊断用例）
 examples/   示例程序
-docs/       language.md、bytecode.md、stdlib.md、cypm.md
-tools/      gen_embed.py（把运行时内嵌进 cyanaot）、cypm.py（包管理器）
+docs/       language.md、bytecode.md、stdlib.md、cypm.md、manual.md、tools.md
+tools/      gen_embed.py（把运行时内嵌进 cyanaot）、cypm.py、cyanfmt.py、cyanlint.py、cyanrepl.py、cyan_lsp.py
+editors/    vscode/（语法高亮扩展）
 ```
 
 ## 测试

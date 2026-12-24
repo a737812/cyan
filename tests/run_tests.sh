@@ -223,6 +223,32 @@ else
     echo "  skip cypm (python3 not found)"
 fi
 
+# ---- developer tools (formatter / lint / repl / LSP) and --lib shared library ----
+if command -v python3 >/dev/null 2>&1 && [ -z "$RUN" ]; then
+    T="$TMP/tools"; mkdir -p "$T"
+    printf 'int main(){\nint x=1+2;\nif(x>0){print(x);}\nreturn 0;\n}\n' > "$T/u.cy"
+    if python3 "$ROOT/tools/cyanfmt.py" "$T/u.cy" | grep -q '^    int x=1+2;$'; then ok; echo "  ok   cyanfmt (indentation)"; else bad "cyanfmt"; fi
+    if python3 "$ROOT/tools/cyanfmt.py" "$T/u.cy" > "$T/f.cy" && python3 "$ROOT/tools/cyanfmt.py" --check "$T/f.cy"; then ok; echo "  ok   cyanfmt --check"; else bad "cyanfmt --check"; fi
+    if python3 "$ROOT/tools/cyanlint.py" "$T/f.cy" 2>/dev/null; then ok; echo "  ok   cyanlint (clean file)"; else bad "cyanlint clean"; fi
+    if printf 'int main() {\n  int x = ;\n  return 0;\n}\n' > "$T/bad.cy" && ! python3 "$ROOT/tools/cyanlint.py" "$T/bad.cy" >/dev/null 2>&1; then ok; echo "  ok   cyanlint (syntax error reported)"; else bad "cyanlint bad"; fi
+    rout="$(printf 'int x = 5;\nx * 2\nx + 1\n:quit\n' | CYAN_BIN="$BIN" python3 "$ROOT/tools/cyanrepl.py" 2>&1 | tr '\n' ' ')"
+    if [ "$rout" = "ok 10 6 " ]; then ok; echo "  ok   cyanrepl (state persists across inputs)"; else bad "cyanrepl: '$rout'"; fi
+    printf 'int add(int a, int b) { return a + b; }\nint mul(int a, int b) { return a * b; }\n' > "$T/lib.cy"
+    if "$BIN/cyanc" --lib "$T/lib.cy" -o "$T/lib.cyb" >/dev/null 2>&1 && "$BIN/cyanaot" "$T/lib.cyb" --lib -o "$T/libfoo.so" --header "$T/foo.h" >/dev/null 2>&1 && grep -q 'cyan_add' "$T/foo.h"; then
+        ok; echo "  ok   cyanaot --lib (shared library + generated header)"
+    else
+        bad "cyanaot --lib"
+    fi
+    if command -v cc >/dev/null 2>&1 && [ -f "$T/libfoo.so" ]; then
+        printf '#include <stdio.h>\n#include "foo.h"\nint main(void){ cyan_lib_init(); printf("%%lld", (long long)cyan_add(2,3)); return 0; }\n' > "$T/host.c"
+        if cc "$T/host.c" -L"$T" -l:libfoo.so -Wl,-rpath,"$T" -o "$T/host" 2>/dev/null && [ "$("$T/host")" = "5" ]; then
+            ok; echo "  ok   shared library callable from C host"
+        else
+            bad "lib host call"
+        fi
+    fi
+fi
+
 echo
 echo "passed: $pass   failed: $fail   (aot skipped for $skip cases)"
 [ "$fail" = 0 ]

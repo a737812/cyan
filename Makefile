@@ -17,18 +17,34 @@ CYANAOT  = $(BIN)/cyanaot
 CYANAS   = $(BIN)/cyanas
 CVM      = $(BIN)/cvm
 CYPM     = $(BIN)/cypm
+CYANFMT  = $(BIN)/cyanfmt
+CYANLINT = $(BIN)/cyanlint
+CYANREPL = $(BIN)/cyanrepl
+CYANLSP  = $(BIN)/cyanlsp
 
 VM_SRCS  = src/cyanvm.c src/bytecode.c src/cyanrt.c src/cyanjit_x64.c src/cyanjit_arm64.c
 
 .PHONY: all clean test install
 
-all: $(CYANC) $(CYANVM) $(CYANAOT) $(CYANAS) $(CVM) $(CYPM)
+all: $(CYANC) $(CYANVM) $(CYANAOT) $(CYANAS) $(CVM) $(CYPM) $(CYANFMT) $(CYANLINT) $(CYANREPL) $(CYANLSP)
 
 $(CVM): $(CYANVM)
 	ln -sf cyanvm $@
 
 $(CYPM): tools/cypm.py | $(BUILD)
 	cp tools/cypm.py $@ && chmod +x $@
+
+$(CYANFMT): tools/cyanfmt.py | $(BUILD)
+	cp tools/cyanfmt.py $@ && chmod +x $@
+
+$(CYANLINT): tools/cyanlint.py | $(BUILD)
+	cp tools/cyanlint.py $@ && chmod +x $@
+
+$(CYANREPL): tools/cyanrepl.py | $(BUILD)
+	cp tools/cyanrepl.py $@ && chmod +x $@
+
+$(CYANLSP): tools/cyan_lsp.py | $(BUILD)
+	cp tools/cyan_lsp.py $@ && chmod +x $@
 
 $(BUILD):
 	mkdir -p $(BUILD)
@@ -53,7 +69,7 @@ test: all
 
 install: all
 	install -d $(DESTDIR)/usr/bin
-	install -m 755 $(CYANC) $(CYANVM) $(CYANAOT) $(CYANAS) $(CYPM) $(DESTDIR)/usr/bin/
+	install -m 755 $(CYANC) $(CYANVM) $(CYANAOT) $(CYANAS) $(CYPM) $(CYANFMT) $(CYANLINT) $(CYANREPL) $(CYANLSP) $(DESTDIR)/usr/bin/
 	install -d $(DESTDIR)/usr/share/cyan/std && install -m 644 lib/std/*.cy $(DESTDIR)/usr/share/cyan/std/
 	ln -sf cyanvm $(DESTDIR)/usr/bin/cvm
 

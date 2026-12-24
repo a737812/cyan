@@ -131,6 +131,14 @@ const unsigned char cyanrt_argc[NAT_COUNT] = {
     /* 100 FORMAT       */ 2,
     /* 101 STR_SET       */ 3,
     /* 102 FFI_INVOKE    */ 3,
+    /* 103 MAP_NEW       */ 0,
+    /* 104 MAP_SET       */ 3,
+    /* 105 MAP_GET       */ 2,
+    /* 106 MAP_HAS       */ 2,
+    /* 107 MAP_DEL       */ 2,
+    /* 108 MAP_LEN       */ 1,
+    /* 109 MAP_KEYS      */ 1,
+    /* 110 MAP_CLEAR     */ 1,
 };
 
 void cyanrt_init(int argc, char **argv) {
@@ -252,7 +260,15 @@ void rt_pstore(int64_t addr, int64_t v) {
  * frames, and frees every unreachable object. */
 #define GC_KIND_STR 1
 #define GC_KIND_ARR 2
+#define GC_KIND_MAP 3
 #define GC_MAX_REGIONS CYAN_GC_MAX_REGIONS
+typedef struct CMap {
+    int64_t len, cap, fill;
+    char **keys;
+    int64_t *klens;
+    int64_t *vals;
+    unsigned char *state; /* 0 empty, 1 used, 2 tombstone */
+} CMap;
 typedef struct GcObj {
     struct GcObj *next;
     void *ptr;
@@ -266,6 +282,7 @@ static rt_size_t g_gc_htcap = 0, g_gc_htcount = 0;
 static rt_size_t g_gc_bytes = 0, g_gc_live = 0;
 static rt_size_t g_gc_limit = 8u * 1024u * 1024u;
 static int g_gc_pending = 0;
+int cyanrt_gc_pending_flag = 0;
 const int64_t *cyanrt_gc_regions[GC_MAX_REGIONS];
 unsigned long cyanrt_gc_region_n[GC_MAX_REGIONS];
 int cyanrt_gc_nregions = 0;
@@ -313,7 +330,7 @@ static void gc_register_obj(void *ptr, int kind, rt_size_t bytes, int64_t len) {
         while ((g_gc_live + 1) * 10 >= nc * 7) nc *= 2;
         gc_ht_build(nc);
     } else gc_ht_insert(o);
-    if (g_gc_bytes > g_gc_limit) g_gc_pending = 1;
+    if (g_gc_bytes > g_gc_limit) { g_gc_pending = 1; cyanrt_gc_pending_flag = 1; }
 }
 static void gc_mark_obj(GcObj *o) {
     if (!o || o->mark) return;
@@ -394,7 +411,7 @@ void cyanrt_gc_update_top(const void *p, unsigned long n) {
     }
 }
 int64_t cyanrt_gc_collect(void) {
-    g_gc_pending = 0;
+    g_gc_pending = 0; cyanrt_gc_pending_flag = 0;
     g_mark_n = 0;
     for (int i = 0; i < cyanrt_gc_nregions; i++)
         if (cyanrt_gc_regions[i]) gc_scan_range(cyanrt_gc_regions[i], cyanrt_gc_region_n[i]);
@@ -405,6 +422,9 @@ int64_t cyanrt_gc_collect(void) {
         if (o->kind == GC_KIND_ARR) {
             const int64_t *a = (const int64_t *)o->ptr;
             for (int64_t i = 0; i < o->len; i++) gc_mark_word(a[i]);
+        } else if (o->kind == GC_KIND_MAP) {
+            CMap *m = (CMap *)o->ptr;
+            for (int64_t i = 0; i < m->cap; i++) if (m->state[i] == 1) gc_mark_word(m->vals[i]);
         }
     }
     int64_t freed = 0;
@@ -421,6 +441,12 @@ int64_t cyanrt_gc_collect(void) {
             if (o->kind == GC_KIND_STR) {
                 CStr *s = (CStr *)o->ptr;
                 if (s) { free(s->data); free(s); }
+            } else if (o->kind == GC_KIND_MAP) {
+                CMap *m = (CMap *)o->ptr;
+                if (m) {
+                    for (int64_t i = 0; i < m->cap; i++) if (m->state[i] == 1) free(m->keys[i]);
+                    free(m->keys); free(m->klens); free(m->vals); free(m->state); free(m);
+                }
             } else {
                 free((char *)o->ptr - sizeof(int64_t));
             }
@@ -495,6 +521,123 @@ int64_t rt_str_concat(int64_t a, int64_t b) {
     r->data[la + lb] = 0;
     return h;
 }
+/* ---- hash map: string keys -> int64 values (NAT_MAP_*) ---- */
+static uint64_t map_hash(const char *s, int64_t n) {
+    uint64_t h = 1469598103934665603ULL;
+    for (int64_t i = 0; i < n; i++) { h ^= (unsigned char)s[i]; h *= 1099511628211ULL; }
+    return h;
+}
+static CMap *map_head(int64_t hh) {
+    CMap *m = (CMap *)(intptr_t)hh;
+    if (!m) cyanrt_trap("null map dereference");
+    return m;
+}
+static int map_keyeq(const CMap *m, int64_t slot, const char *k, int64_t n) {
+    if (m->klens[slot] != n) return 0;
+    for (int64_t i = 0; i < n; i++) if (m->keys[slot][i] != k[i]) return 0;
+    return 1;
+}
+static void map_rehash(CMap *m, int64_t ncap) {
+    char **nk = (char **)xmalloc((rt_size_t)ncap * sizeof(char *));
+    int64_t *nl = (int64_t *)xmalloc((rt_size_t)ncap * sizeof(int64_t));
+    int64_t *nv = (int64_t *)xmalloc((rt_size_t)ncap * sizeof(int64_t));
+    unsigned char *ns = (unsigned char *)xmalloc((rt_size_t)ncap);
+    if (!nk || !nl || !nv || !ns) cyanrt_trap("out of memory");
+    for (int64_t i = 0; i < ncap; i++) ns[i] = 0;
+    for (int64_t i = 0; i < m->cap; i++) {
+        if (m->state[i] != 1) continue;
+        int64_t j = (int64_t)(map_hash(m->keys[i], m->klens[i]) & (uint64_t)(ncap - 1));
+        while (ns[j]) j = (j + 1) & (ncap - 1);
+        ns[j] = 1; nk[j] = m->keys[i]; nl[j] = m->klens[i]; nv[j] = m->vals[i];
+    }
+    free(m->keys); free(m->klens); free(m->vals); free(m->state);
+    m->keys = nk; m->klens = nl; m->vals = nv; m->state = ns;
+    m->cap = ncap; m->fill = m->len;
+}
+static int64_t map_find(CMap *m, const char *k, int64_t n, int64_t *slot_out) {
+    if (m->cap == 0) return 0;
+    int64_t j = (int64_t)(map_hash(k, n) & (uint64_t)(m->cap - 1));
+    for (int64_t probes = 0; probes < m->cap; probes++) {
+        if (m->state[j] == 0) { *slot_out = j; return 0; }
+        if (m->state[j] == 1 && map_keyeq(m, j, k, n)) { *slot_out = j; return 1; }
+        j = (j + 1) & (m->cap - 1);
+    }
+    *slot_out = j;
+    return 0;
+}
+int64_t rt_map_new(void) {
+    CMap *m = (CMap *)xmalloc(sizeof(CMap));
+    if (!m) cyanrt_trap("out of memory");
+    memset(m, 0, sizeof(CMap));
+    gc_register_obj(m, GC_KIND_MAP, (rt_size_t)sizeof(CMap), 0);
+    return (int64_t)(intptr_t)m;
+}
+int64_t rt_map_len(int64_t hh) { return map_head(hh)->len; }
+int64_t rt_map_set(int64_t hh, int64_t kh, int64_t val) {
+    CMap *m = map_head(hh);
+    const char *k = sdata(kh);
+    int64_t n = s_len(kh);
+    int64_t slot = 0;
+    if (m->cap && map_find(m, k, n, &slot)) { m->vals[slot] = val; return 1; }
+    if (m->cap == 0 || (m->fill + 1) * 10 >= m->cap * 7) {
+        int64_t nc = m->cap ? m->cap * 2 : 16;
+        map_rehash(m, nc);
+        map_find(m, k, n, &slot);
+    }
+    char *kc = (char *)xmalloc((rt_size_t)n + 1);
+    if (!kc) cyanrt_trap("out of memory");
+    for (int64_t i = 0; i < n; i++) kc[i] = k[i];
+    kc[n] = 0;
+    if (m->state[slot] != 1) m->fill++;
+    m->state[slot] = 1;
+    m->keys[slot] = kc;
+    m->klens[slot] = n;
+    m->vals[slot] = val;
+    m->len++;
+    return 1;
+}
+int64_t rt_map_get(int64_t hh, int64_t kh) {
+    CMap *m = map_head(hh);
+    int64_t slot = 0;
+    if (!m->cap) return 0;
+    if (!map_find(m, sdata(kh), s_len(kh), &slot)) return 0;
+    return m->vals[slot];
+}
+int64_t rt_map_has(int64_t hh, int64_t kh) {
+    CMap *m = map_head(hh);
+    int64_t slot = 0;
+    if (!m->cap) return 0;
+    return map_find(m, sdata(kh), s_len(kh), &slot) ? 1 : 0;
+}
+int64_t rt_map_del(int64_t hh, int64_t kh) {
+    CMap *m = map_head(hh);
+    int64_t slot = 0;
+    if (!m->cap) return 0;
+    if (!map_find(m, sdata(kh), s_len(kh), &slot)) return 0;
+    free(m->keys[slot]);
+    m->keys[slot] = 0;
+    m->state[slot] = 2;
+    m->len--;
+    return 1;
+}
+int64_t rt_map_clear(int64_t hh) {
+    CMap *m = map_head(hh);
+    for (int64_t i = 0; i < m->cap; i++) if (m->state[i] == 1) free(m->keys[i]);
+    if (m->state) memset(m->state, 0, (rt_size_t)m->cap);
+    m->len = 0; m->fill = 0;
+    return 0;
+}
+int64_t rt_map_keys(int64_t hh) {
+    CMap *m = map_head(hh);
+    int64_t lst = rt_list_new();
+    for (int64_t i = 0; i < m->cap; i++) {
+        if (m->state[i] != 1) continue;
+        int64_t ks = str_from_buf(m->keys[i], (rt_size_t)m->klens[i]);
+        rt_list_push(lst, ks);
+    }
+    return lst;
+}
+
 /* Append b to a IN PLACE and return a.  Aliases of a observe the change.
  * A string literal is immutable: appending to a literal (or to an alias that
  * still points at a literal) first makes a private mutable copy, so the
@@ -920,7 +1063,7 @@ int64_t rt_ffi_free(int64_t p) {
 /* ---------------- GUI: minimal immediate-mode single window ----------------
  * Linux/BSD: X11 via dlopen("libX11.so.6") (no build-time headers needed).
  * Windows:   user32.dll / gdi32.dll via LoadLibraryA/GetProcAddress.
- * macOS:     gui_alert via CoreFoundation; no window backend (gui_open -> 0).
+ * macOS:     Cocoa window via dynamic Objective-C runtime (AppKit); gui_alert via CoreFoundation.
  * No display / unsupported platform: gui_open returns 0, draw calls are no-ops.
  * Colors are 0xRRGGBB. */
 #if defined(_WIN32)
@@ -1093,6 +1236,75 @@ static int gui_win_load(void) {
 }
 #endif
 
+#if GUI_PLATFORM == 2
+/* macOS: Cocoa window through the dynamic Objective-C runtime (no headers). */
+typedef void *gui_id;
+typedef struct { double x, y; } gui_CGPoint;
+typedef struct { double w, h; } gui_CGSize;
+typedef struct { gui_CGPoint origin; gui_CGSize size; } gui_CGRect;
+static void (*g_mac_osend)(void) = 0;
+static gui_id (*g_mac_sel)(const char *) = 0;
+static gui_id (*g_mac_cls)(const char *) = 0;
+static gui_id (*g_mac_allocpair)(gui_id, gui_id, const char *) = 0;
+static int (*g_mac_addmethod)(gui_id, gui_id, void (*)(void), const char *) = 0;
+static void (*g_mac_regpair)(gui_id) = 0;
+static gui_id g_mac_app = 0, g_mac_win = 0, g_mac_view = 0, g_mac_mode = 0;
+static int g_mac_w = 0, g_mac_h = 0;
+#define MAC_MAX_ITEMS 1024
+static struct { int kind; int x, y, w, h; int color; char text[128]; } g_mac_items[MAC_MAX_ITEMS];
+static int g_mac_nitems = 0;
+static int g_mac_bg = 0xffffff;
+static void mac_pump(void) {
+    if (!g_mac_win) return;
+    gui_id rl = ((gui_id (*)(gui_id, gui_id))g_mac_osend)(g_mac_cls("NSRunLoop"), g_mac_sel("currentRunLoop"));
+    gui_id date = ((gui_id (*)(gui_id, gui_id, double))g_mac_osend)(g_mac_cls("NSDate"), g_mac_sel("dateWithTimeIntervalSinceNow:"), 0.001);
+    ((long (*)(gui_id, gui_id, gui_id, gui_id))g_mac_osend)(rl, g_mac_sel("runMode:beforeDate:"), g_mac_mode, date);
+}
+static void mac_view_draw(gui_id self, gui_id cmd, gui_CGRect rect) {
+    (void)self; (void)cmd; (void)rect;
+    gui_id nscolor = g_mac_cls("NSColor");
+    gui_id nsstr = g_mac_cls("NSString");
+    /* background */
+    double br = ((g_mac_bg >> 16) & 255) / 255.0, bg = ((g_mac_bg >> 8) & 255) / 255.0, bb = (g_mac_bg & 255) / 255.0;
+    gui_id bgc = ((gui_id (*)(gui_id, gui_id, double, double, double, double))g_mac_osend)(nscolor, g_mac_sel("colorWithCalibratedRed:green:blue:alpha:"), br, bg, bb, 1.0);
+    ((void (*)(gui_id, gui_id))g_mac_osend)(bgc, g_mac_sel("setFill"));
+    gui_CGRect full; full.origin.x = 0; full.origin.y = 0; full.size.w = g_mac_w; full.size.h = g_mac_h;
+    ((void (*)(gui_id, gui_id, gui_CGRect))g_mac_osend)(g_mac_cls("NSBezierPath"), g_mac_sel("fillRect:"), full);
+    for (int i = 0; i < g_mac_nitems; i++) {
+        int k = g_mac_items[i].kind, x = g_mac_items[i].x, y = g_mac_items[i].y;
+        int w = g_mac_items[i].w, h = g_mac_items[i].h, c = g_mac_items[i].color;
+        if (k == 0) {
+            double r = ((c >> 16) & 255) / 255.0, gg = ((c >> 8) & 255) / 255.0, b = (c & 255) / 255.0;
+            gui_id col = ((gui_id (*)(gui_id, gui_id, double, double, double, double))g_mac_osend)(nscolor, g_mac_sel("colorWithCalibratedRed:green:blue:alpha:"), r, gg, b, 1.0);
+            ((void (*)(gui_id, gui_id))g_mac_osend)(col, g_mac_sel("setFill"));
+            gui_CGRect rc; rc.origin.x = x; rc.origin.y = g_mac_h - y - h; rc.size.w = w; rc.size.h = h;
+            ((void (*)(gui_id, gui_id, gui_CGRect))g_mac_osend)(g_mac_cls("NSBezierPath"), g_mac_sel("fillRect:"), rc);
+        } else {
+            gui_id st = ((gui_id (*)(gui_id, gui_id, const char *))g_mac_osend)(nsstr, g_mac_sel("stringWithUTF8String:"), g_mac_items[i].text);
+            gui_CGPoint pt; pt.x = x; pt.y = g_mac_h - y - 14;
+            ((void (*)(gui_id, gui_id, gui_CGPoint, gui_id))g_mac_osend)(st, g_mac_sel("drawAtPoint:withAttributes:"), pt, 0);
+        }
+    }
+}
+static int gui_mac_load(void) {
+    if (g_mac_osend) return 1;
+    void *objc = dlopen("/usr/lib/libobjc.A.dylib", 2 | 0x100);
+    if (!objc) return 0;
+    void *appkit = dlopen("/System/Library/Frameworks/AppKit.framework/AppKit", 2 | 0x100);
+    if (!appkit) return 0;
+    g_mac_osend = (void (*)(void))dlsym(objc, "objc_msgSend");
+    g_mac_sel = (gui_id (*)(const char *))dlsym(objc, "sel_registerName");
+    g_mac_cls = (gui_id (*)(const char *))dlsym(objc, "objc_getClass");
+    g_mac_allocpair = (gui_id (*)(gui_id, gui_id, const char *))dlsym(objc, "objc_allocateClassPair");
+    g_mac_addmethod = (int (*)(gui_id, gui_id, void (*)(void), const char *))dlsym(objc, "class_addMethod");
+    g_mac_regpair = (void (*)(gui_id))dlsym(objc, "objc_registerClassPair");
+    gui_id *pm = (gui_id *)dlsym(appkit, "NSDefaultRunLoopMode");
+    g_mac_mode = pm ? *pm : 0;
+    if (!g_mac_osend || !g_mac_sel || !g_mac_cls || !g_mac_allocpair || !g_mac_addmethod || !g_mac_regpair) return 0;
+    return 1;
+}
+#endif
+
 int64_t rt_gui_open(int64_t titleh, int64_t w, int64_t h) {
     const char *title = sdata(titleh);
     if (w <= 0) w = 320;
@@ -1130,6 +1342,34 @@ int64_t rt_gui_open(int64_t titleh, int64_t w, int64_t h) {
     p_ShowWindow(hw, 5); /* SW_SHOW */
     p_UpdateWindow(hw);
     return 1;
+#elif GUI_PLATFORM == 2
+    if (!gui_mac_load()) return 0;
+    if (g_mac_win) return 1;
+    g_mac_app = ((gui_id (*)(gui_id, gui_id))g_mac_osend)(g_mac_cls("NSApplication"), g_mac_sel("sharedApplication"));
+    if (!g_mac_app) return 0;
+    ((int (*)(gui_id, gui_id, long))g_mac_osend)(g_mac_app, g_mac_sel("setActivationPolicy:"), 0);
+    gui_CGRect rc; rc.origin.x = 120; rc.origin.y = 120; rc.size.w = (double)w; rc.size.h = (double)h;
+    gui_id wcls = g_mac_cls("NSWindow");
+    gui_id walloc = ((gui_id (*)(gui_id, gui_id))g_mac_osend)(wcls, g_mac_sel("alloc"));
+    g_mac_win = ((gui_id (*)(gui_id, gui_id, gui_CGRect, unsigned long, unsigned long, int))g_mac_osend)(
+        walloc, g_mac_sel("initWithContentRect:styleMask:backing:defer:"), rc, 15UL, 2UL, 0);
+    if (!g_mac_win) return 0;
+    gui_id vcls = g_mac_allocpair(g_mac_cls("NSView"), g_mac_sel("CyanView"), 0);
+    if (!vcls) vcls = g_mac_cls("CyanView");
+    else {
+        g_mac_addmethod(vcls, g_mac_sel("drawRect:"), (void (*)(void))mac_view_draw, "v@:{CGRect={CGPoint=dd}{CGSize=dd}}");
+        g_mac_addmethod(vcls, g_mac_sel("isFlipped"), (void (*)(void))0, "c@:");
+        g_mac_regpair(vcls);
+    }
+    gui_id valloc = ((gui_id (*)(gui_id, gui_id))g_mac_osend)(vcls, g_mac_sel("alloc"));
+    g_mac_view = ((gui_id (*)(gui_id, gui_id, gui_CGRect))g_mac_osend)(valloc, g_mac_sel("initWithFrame:"), rc);
+    ((void (*)(gui_id, gui_id, gui_id))g_mac_osend)(g_mac_win, g_mac_sel("setContentView:"), g_mac_view);
+    gui_id titleo = ((gui_id (*)(gui_id, gui_id, const char *))g_mac_osend)(g_mac_cls("NSString"), g_mac_sel("stringWithUTF8String:"), title);
+    ((void (*)(gui_id, gui_id, gui_id))g_mac_osend)(g_mac_win, g_mac_sel("setTitle:"), titleo);
+    ((void (*)(gui_id, gui_id, gui_id))g_mac_osend)(g_mac_win, g_mac_sel("makeKeyAndOrderFront:"), 0);
+    ((void (*)(gui_id, gui_id, int))g_mac_osend)(g_mac_app, g_mac_sel("activateIgnoringOtherApps:"), 1);
+    g_mac_w = (int)w; g_mac_h = (int)h; g_mac_nitems = 0;
+    return 1;
 #else
     (void)title;
     return 0;
@@ -1145,12 +1385,24 @@ int64_t rt_gui_close(void) {
     g_xdpy = 0; g_xwin = 0; g_xgc = 0;
 #elif GUI_PLATFORM == 1
     g_whwnd = 0;
+#elif GUI_PLATFORM == 2
+    if (g_mac_win) {
+        ((void (*)(gui_id, gui_id))g_mac_osend)(g_mac_win, g_mac_sel("orderOut:"));
+        ((void (*)(gui_id, gui_id))g_mac_osend)(g_mac_win, g_mac_sel("close"));
+    }
+    g_mac_win = 0; g_mac_view = 0; g_mac_nitems = 0;
 #endif
     return 0;
 }
 int64_t rt_gui_flush(void) {
 #if GUI_PLATFORM == 0
     if (g_xdpy) { p_XFlush(g_xdpy); return 0; }
+#elif GUI_PLATFORM == 2
+    if (g_mac_view) {
+        ((void (*)(gui_id, gui_id))g_mac_osend)(g_mac_view, g_mac_sel("setNeedsDisplay:"));
+        ((void (*)(gui_id, gui_id))g_mac_osend)(g_mac_view, g_mac_sel("displayIfNeeded"));
+        mac_pump();
+    }
 #endif
     return 0;
 }
@@ -1177,6 +1429,10 @@ int64_t rt_gui_poll(void) {
         p_DispatchMessageA(msg);
     }
     return closed;
+#elif GUI_PLATFORM == 2
+    if (!g_mac_win) return 0;
+    mac_pump();
+    return 0;
 #else
     return 0;
 #endif
@@ -1197,6 +1453,14 @@ static int64_t gui_fill(int x, int y, int w, int h, int64_t color) {
     p_DeleteObject(br);
     p_ReleaseDC(g_whwnd, dc);
     return 0;
+#elif GUI_PLATFORM == 2
+    if (!g_mac_win) return 0;
+    if (g_mac_nitems < MAC_MAX_ITEMS) {
+        int i = g_mac_nitems++;
+        g_mac_items[i].kind = 0; g_mac_items[i].x = x; g_mac_items[i].y = y;
+        g_mac_items[i].w = w; g_mac_items[i].h = h; g_mac_items[i].color = (int)color;
+    }
+    return 0;
 #else
     (void)x; (void)y; (void)w; (void)h; (void)color;
     return 0;
@@ -1216,6 +1480,11 @@ int64_t rt_gui_clear(int64_t color) {
     p_FillRect(dc, &r, br);
     p_DeleteObject(br);
     p_ReleaseDC(g_whwnd, dc);
+    return 0;
+#elif GUI_PLATFORM == 2
+    if (!g_mac_win) return 0;
+    g_mac_bg = (int)color;
+    g_mac_nitems = 0;
     return 0;
 #else
     (void)color;
@@ -1240,6 +1509,16 @@ int64_t rt_gui_text(int64_t x, int64_t y, int64_t sh, int64_t color) {
     p_SetTextColor(dc, (uint32_t)color);
     p_TextOutA(dc, (int)x, (int)y, s, (int)strlen(s));
     p_ReleaseDC(g_whwnd, dc);
+    return 0;
+#elif GUI_PLATFORM == 2
+    if (!g_mac_win) return 0;
+    if (g_mac_nitems < MAC_MAX_ITEMS) {
+        int i = g_mac_nitems++;
+        g_mac_items[i].kind = 1; g_mac_items[i].x = (int)x; g_mac_items[i].y = (int)y;
+        g_mac_items[i].color = (int)color;
+        long n = (long)strlen(s); if (n >= (long)sizeof(g_mac_items[i].text)) n = (long)sizeof(g_mac_items[i].text) - 1;
+        memcpy(g_mac_items[i].text, s, (rt_size_t)n); g_mac_items[i].text[n] = 0;
+    }
     return 0;
 #else
     (void)x; (void)y; (void)s; (void)color;
@@ -1277,6 +1556,14 @@ int64_t rt_gui_alert(int64_t titleh, int64_t msgh) {
     alert(0.0, 0, 0, 0, 0, ts, ms, 0, 0, 0);
     rel(ts); rel(ms);
     return 1;
+#elif GUI_PLATFORM == 0
+    /* Linux/BSD: xmessage or zenity when available; returns 0 when neither exists. */
+    char cmd[1024];
+    int n = snprintf(cmd, sizeof(cmd),
+        "xmessage -center -title \"%s\" \"%s\" >/dev/null 2>&1 || zenity --info --title=\"%s\" --text=\"%s\" >/dev/null 2>&1",
+        title, msg, title, msg);
+    if (n <= 0 || n >= (int)sizeof(cmd)) return 0;
+    return system(cmd) == 0 ? 1 : 0;
 #else
     (void)title; (void)msg;
     return 0;
@@ -1291,12 +1578,17 @@ int64_t rt_format(int64_t fmth, int64_t bufh) {
     int64_t *d = list_data(h);
     int64_t np = h[0] / 2;
     rt_size_t cap = 256, n = 0;
-    char *out = (char *)malloc(cap);
-    if (!out) cyanrt_trap("out of memory");
+    char stackbuf[256];
+    char *out = stackbuf;
+    int heap = 0;
     int64_t pi = 0;
 #define FMT_APPEND(str, len) do { \
         rt_size_t _l = (rt_size_t)(len); \
-        while (n + _l + 1 > cap) { cap *= 2; out = (char *)realloc(out, cap); if (!out) cyanrt_trap("out of memory"); } \
+        while (n + _l + 1 > cap) { \
+            rt_size_t ncap = cap * 2; \
+            if (heap) { out = (char *)realloc(out, ncap); if (!out) cyanrt_trap("out of memory"); } \
+            else { char *_nb = (char *)malloc(ncap); if (!_nb) cyanrt_trap("out of memory"); memcpy(_nb, out, n); out = _nb; heap = 1; } \
+            cap = ncap; } \
         memcpy(out + n, (str), _l); n += _l; } while (0)
     for (const char *p = f; *p; p++) {
         if (*p != '%') { FMT_APPEND(p, 1); continue; }
@@ -1323,7 +1615,7 @@ int64_t rt_format(int64_t fmth, int64_t bufh) {
     }
 #undef FMT_APPEND
     int64_t res = str_from_buf(out, n);
-    free(out);
+    if (heap) free(out);
     return res;
 }
 
@@ -1562,6 +1854,14 @@ int64_t cyanrt_native(int idx, const int64_t *a, int argc) {
     case NAT_FORMAT: return rt_format(a[0], a[1]);
     case NAT_STR_SET: return rt_str_set(a[0], a[1], a[2]);
     case NAT_FFI_INVOKE: return rt_ffi_invoke(a[0], a[1], a[2]);
+    case NAT_MAP_NEW: return rt_map_new();
+    case NAT_MAP_SET: return rt_map_set(a[0], a[1], a[2]);
+    case NAT_MAP_GET: return rt_map_get(a[0], a[1]);
+    case NAT_MAP_HAS: return rt_map_has(a[0], a[1]);
+    case NAT_MAP_DEL: return rt_map_del(a[0], a[1]);
+    case NAT_MAP_LEN: return rt_map_len(a[0]);
+    case NAT_MAP_KEYS: return rt_map_keys(a[0]);
+    case NAT_MAP_CLEAR: return rt_map_clear(a[0]);
     case NAT_FILE_APPEND: {
         const char *path = sdata(a[0]);
         FILE *f = fopen(path, "ab");

@@ -249,6 +249,27 @@ static int64_t vm_call(uint32_t fidx, const int64_t *args) {
             st[sp++] = r;
             break;
         }
+        case OP_CALLI: {
+            if (pc + 4 > n) goto bad;
+            uint32_t ac = rd_u32(c + pc); pc += 4;
+            if (sp < (int64_t)ac + 1) goto bad;
+            int64_t fidx = st[--sp];
+            if (fidx < 0 || fidx >= (int64_t)g_prog.nfunc) {
+                cyanrt_trap_pc = (long)pc - 5;
+                cyanrt_trap("indirect call: bad function pointer");
+            }
+            if ((uint32_t)g_prog.funcs[fidx].nparams != ac) {
+                cyanrt_trap_pc = (long)pc - 5;
+                cyanrt_trap("indirect call: argument count mismatch");
+            }
+            cyanrt_trap_pc = (long)pc - 5;
+            VM_GC_SYNC(st, sp);
+            int64_t r = vm_call((uint32_t)fidx, &st[sp - ac]);
+            sp -= ac;
+            if (!vm_reserve(&st, &stcap, sp + 1)) goto bad;
+            st[sp++] = r;
+            break;
+        }
         case OP_CALLN: {
             if (pc + 4 > n) goto bad;
             uint32_t ni = rd_u32(c + pc); pc += 4;
@@ -261,7 +282,7 @@ static int64_t vm_call(uint32_t fidx, const int64_t *args) {
             if (!vm_reserve(&st, &stcap, sp + 1)) goto bad;
             st[sp++] = r;
             VM_GC_SYNC(st, sp);
-            cyanrt_gc_poll();
+            if (cyanrt_gc_pending_flag) cyanrt_gc_poll();
             break;
         }
         case OP_RET: {
@@ -278,7 +299,7 @@ static int64_t vm_call(uint32_t fidx, const int64_t *args) {
             cyanrt_trap_pc = (long)pc - 1;
             st[sp - 1] = (int64_t)(intptr_t)rt_newarr(st[sp - 1]);
             VM_GC_SYNC(st, sp);
-            cyanrt_gc_poll();
+            if (cyanrt_gc_pending_flag) cyanrt_gc_poll();
             break;
         }
         case OP_ALOAD: {
@@ -309,7 +330,7 @@ static int64_t vm_call(uint32_t fidx, const int64_t *args) {
             cyanrt_trap_pc = (long)pc - 1;
             st[sp - 1] = (int64_t)(intptr_t)rt_newobj(st[sp - 1]);
             VM_GC_SYNC(st, sp);
-            cyanrt_gc_poll();
+            if (cyanrt_gc_pending_flag) cyanrt_gc_poll();
             break;
         }
         case OP_FGET: {

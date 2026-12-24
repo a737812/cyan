@@ -15,7 +15,7 @@ static Tok *toks; static int ntok, tpos;
 
 static const char *keywords[] = { "int", "string", "void", "if", "else", "while", "for",
     "return", "break", "continue", "do", "switch", "case", "default",
-    "bool", "const", "strings", "true", "false", "struct", "double", "list", "try", "catch", "namespace", "enum", "static", NULL };
+    "bool", "const", "strings", "true", "false", "struct", "double", "list", "map", "try", "catch", "namespace", "enum", "static", NULL };
 
 static const char *g_srcname = "<input>";
 typedef struct { const char *file; int lineno; } LineMap;
@@ -526,7 +526,7 @@ static void expect(const char *s) {
 }
 
 /* ---------------- types & symbols ---------------- */
-enum { TY_INT = 1, TY_STR = 2, TY_VOID = 3, TY_SARR = 4, TY_FLOAT = 5, TY_LIST = 6, TY_FARR = 7 }; /* TY_SARR = strings, TY_FARR = doubles */
+enum { TY_INT = 1, TY_STR = 2, TY_VOID = 3, TY_SARR = 4, TY_FLOAT = 5, TY_LIST = 6, TY_FARR = 7, TY_FNPTR = 8, TY_MAP = 9 }; /* TY_SARR = strings, TY_FARR = doubles */
 #define TY_STRUCT_BASE 100    /* struct types: TY_STRUCT_BASE + struct index */
 #define TY_PTR_BASE 1000      /* pointer types: TY_PTR_BASE + pointee type */
 #define TY_STRUCTARR_BASE 20000 /* arrays of struct handles: TY_STRUCTARR_BASE + struct index */
@@ -689,8 +689,8 @@ static int stmt_starts_struct_decl(void) {
     return 0;
 }
 
-typedef struct { char name[64]; int type; int slot; int is_const; int used; int line; int alias_gidx; } Local;
-typedef struct { char name[64]; int type; int idx; int is_const; } Global;
+typedef struct { char name[64]; int type; int slot; int is_const; int used; int line; int alias_gidx; int sig; } Local;
+typedef struct { char name[64]; int type; int idx; int is_const; int sig; } Global;
 typedef struct {
     char name[64]; int nparams; int nlocals; int defined; int rettype;
     uint8_t *code; uint32_t len, cap;
@@ -846,6 +846,14 @@ static const Builtin builtins[] = {
     { "list_clear", NAT_LIST_CLEAR, 1, TY_INT,  {TY_LIST} },
     { "list_reverse",NAT_LIST_REVERSE,1,TY_INT, {TY_LIST} },
     { "list_sort",  NAT_LIST_SORT,  1, TY_INT,  {TY_LIST} },
+    { "map_new",    NAT_MAP_NEW,    0, TY_MAP,  {0} },
+    { "map_set",    NAT_MAP_SET,    3, TY_INT,  {TY_MAP, TY_STR, 0} },
+    { "map_get",    NAT_MAP_GET,    2, TY_INT,  {TY_MAP, TY_STR} },
+    { "map_has",    NAT_MAP_HAS,    2, TY_INT,  {TY_MAP, TY_STR} },
+    { "map_del",    NAT_MAP_DEL,    2, TY_INT,  {TY_MAP, TY_STR} },
+    { "map_len",    NAT_MAP_LEN,    1, TY_INT,  {TY_MAP} },
+    { "map_keys",   NAT_MAP_KEYS,   1, TY_LIST, {TY_MAP} },
+    { "map_clear",  NAT_MAP_CLEAR,  1, TY_INT,  {TY_MAP} },
     { "list_contains",NAT_LIST_CONTAINS,2,TY_INT,{TY_LIST, 0} },
     { "list_join",  NAT_LIST_JOIN,  2, TY_STR,  {TY_LIST, TY_STR} },
     { "list_clone", NAT_LIST_CLONE, 1, TY_LIST, {TY_LIST} },
@@ -905,6 +913,7 @@ static int add_local(const char *name, int ty, int line) {
     locals[nlocals].used = 0;
     locals[nlocals].line = line;
     locals[nlocals].alias_gidx = -1;
+    locals[nlocals].sig = -1;
     g_scope[nlocals] = g_scope_cur;
     nlocals++;
     if (nlocals > g_max_locals) g_max_locals = nlocals;
@@ -921,6 +930,8 @@ static const char *tyname(int ty) {
     if (ty == TY_SARR) return "strings";
     if (ty == TY_LIST) return "list";
     if (ty == TY_FARR) return "double[]";
+    if (ty == TY_FNPTR) return "fnptr";
+    if (ty == TY_MAP) return "map";
     char *b = bufs[bi++ & 7];
     if (is_structarr_ty(ty) && structarr_of(ty) < g_nstructs) {
         snprintf(b, 128, "struct %s[]", g_structs[structarr_of(ty)].name);
@@ -935,6 +946,69 @@ static const char *tyname(int ty) {
         return b;
     }
     return "?";
+}
+
+/* ---- function pointer signatures (TY_FNPTR) ---- */
+typedef struct { int ret; int n; int ptypes[16]; } FnSig;
+static FnSig g_fnsigs[128];
+static int g_nfnsigs = 0;
+static int fnptr_sig_get(int ret, int n, const int *pt) {
+    for (int i = 0; i < g_nfnsigs; i++) {
+        if (g_fnsigs[i].ret != ret || g_fnsigs[i].n != n) continue;
+        int ok = 1;
+        for (int j = 0; j < n && j < 16; j++) if (g_fnsigs[i].ptypes[j] != pt[j]) { ok = 0; break; }
+        if (ok) return i;
+    }
+    if (g_nfnsigs >= 128) die(0, "too many function pointer signatures");
+    int id = g_nfnsigs++;
+    g_fnsigs[id].ret = ret;
+    g_fnsigs[id].n = n > 16 ? 16 : n;
+    for (int j = 0; j < n && j < 16; j++) g_fnsigs[id].ptypes[j] = pt[j];
+    return id;
+}
+/* Look up an existing function by name without creating a forward entry. */
+static int func_find(const char *name) {
+    int i;
+    char q[140];
+    int qualify = (g_ns_active && !strstr(name, "::"));
+    if (qualify) {
+        snprintf(q, sizeof(q), "%s::%s", g_ns_name, name);
+        for (i = 0; i < nfunc; i++) if (strcmp(funcs[i].name, q) == 0) return i;
+    }
+    for (i = 0; i < nfunc; i++) if (strcmp(funcs[i].name, name) == 0) return i;
+    return -1;
+}
+static int var_fn_sig(const char *nm) {
+    int li = find_local(nm);
+    if (li >= 0) return locals[li].sig;
+    int gi = find_global(nm);
+    if (gi >= 0) return globals[gi].sig;
+    return -1;
+}
+static int fnptr_sig_ptypes(int sig, int *ret) {
+    *ret = sig >= 0 && sig < g_nfnsigs ? g_fnsigs[sig].ret : TY_INT;
+    return sig >= 0 && sig < g_nfnsigs ? g_fnsigs[sig].n : -1;
+}
+/* Parse the parameter list of a function-pointer type: `(int, double)` */
+static int parse_fnptr_params(int *pts) {
+    int np = 0;
+    expect("(");
+    if (!is_p(")")) {
+        if (is_kw("void") && peek(1)->kind == TK_PUNCT && strcmp(peek(1)->text, ")") == 0) next();
+        else {
+            for (;;) {
+                int pt = parse_type();
+                while (is_p("*")) { next(); pt = ptr_to(pt); }
+                if (cur()->kind == TK_IDENT) next(); /* optional parameter name */
+                if (np < 16) pts[np] = pt;
+                np++;
+                if (is_p(",")) { next(); continue; }
+                break;
+            }
+        }
+    }
+    expect(")");
+    return np;
 }
 
 /* Emit a load of a local or global variable; *type_out gets its declared type. */
@@ -1103,7 +1177,11 @@ static int parse_primary(int *t) {
             *t = ptr_to(locals[li].type); return 0;
         }
         int gi = find_global(anm);
-        if (gi < 0) die(aln, "undefined variable '%s'", anm);
+        if (gi < 0) {
+            int ffi = func_find(anm);
+            if (ffi >= 0) { emit_push_i64(ffi); *t = TY_FNPTR; return 0; }
+            die(aln, "undefined variable '%s'", anm);
+        }
         emit1(OP_ADDR_GLOB); emit32((uint32_t)globals[gi].idx);
         *t = ptr_to(globals[gi].type); return 0;
     }
@@ -1296,11 +1374,52 @@ static int parse_primary(int *t) {
                     else if (b->at[i] == TY_INT && at != TY_INT) die(line, "arg %d of %s must be int (got %s)", i + 1, b->name, tyname(at));
                     else if (b->at[i] == TY_FLOAT && at != TY_FLOAT) die(line, "arg %d of %s must be double (got %s)", i + 1, b->name, tyname(at));
                     else if (b->at[i] == TY_LIST && at != TY_LIST) die(line, "arg %d of %s must be list (got %s)", i + 1, b->name, tyname(at));
+                    else if (b->at[i] == TY_MAP && at != TY_MAP) die(line, "arg %d of %s must be map (got %s)", i + 1, b->name, tyname(at));
                 }
                 expect(")");
                 emit1(OP_CALLN); emit32((uint32_t)b->native);
                 emit_try_err_check();
                 *t = b->ret; return 0;
+            }
+            if (var_type_of(name) == TY_FNPTR) {
+                /* indirect call through a function pointer variable */
+                int vsig = var_fn_sig(name);
+                int fret = TY_INT;
+                int fsn = fnptr_sig_ptypes(vsig, &fret);
+                int n = 0, aty[16];
+                if (!is_p(")")) {
+                    for (;;) {
+                        int at;
+                        if (parse_expr(&at) < 0) return -1;
+                        if (n < 16) aty[n] = at;
+                        n++;
+                        if (is_p(",")) { next(); continue; }
+                        break;
+                    }
+                }
+                expect(")");
+                if (fsn >= 0) {
+                    if (n != fsn) die(line, "function pointer '%s' expects %d args, got %d", name, fsn, n);
+                    for (int i = 0; i < n && i < 16; i++) {
+                        int want = g_fnsigs[vsig].ptypes[i], got = aty[i];
+                        int okc = (want == TY_INT) ? (got == TY_INT) :
+                                  (want == TY_STR) ? (got == TY_STR) :
+                                  (want == TY_SARR) ? (got == TY_SARR || got == TY_INT) :
+                                  (want == TY_FNPTR) ? (got == TY_FNPTR) : (got == want);
+                        if (!okc) die(line, "type mismatch in argument %d of function pointer '%s': expected %s, got %s", i + 1, name, tyname(want), tyname(got));
+                    }
+                }
+                int li = find_local(name);
+                if (li >= 0) {
+                    if (locals[li].alias_gidx >= 0) { emit1(OP_GLOAD); emit32((uint32_t)locals[li].alias_gidx); }
+                    else { emit1(OP_LOAD); emit16((uint16_t)locals[li].slot); }
+                } else {
+                    int gi = find_global(name);
+                    emit1(OP_GLOAD); emit32((uint32_t)globals[gi].idx);
+                }
+                emit1(OP_CALLI); emit32((uint32_t)n);
+                emit_try_err_check();
+                *t = fret; return 0;
             }
             int fi = func_idx(name);
             int n = 0, aty[16];
@@ -1385,7 +1504,11 @@ static int parse_primary(int *t) {
         }
         else {
             int gi = find_global(name);
-            if (gi < 0) die(line, "undefined identifier '%s'", name);
+            if (gi < 0) {
+                int ffi = func_find(name);
+                if (ffi >= 0) { emit_push_i64(ffi); *t = TY_FNPTR; return 0; }
+                die(line, "undefined identifier '%s'", name);
+            }
             emit1(OP_GLOAD); emit32((uint32_t)globals[gi].idx); vty = globals[gi].type;
         }
         *t = vty;
@@ -1614,6 +1737,7 @@ static int parse_type(void) {
     else if (is_kw("string")) { next(); t = TY_STR; }
     else if (is_kw("strings")) { next(); t = TY_SARR; }
     else if (is_kw("list")) { next(); t = TY_LIST; }
+    else if (is_kw("map")) { next(); t = TY_MAP; }
     else if (is_kw("enum")) { next(); if (cur()->kind == TK_IDENT) next(); t = TY_INT; }
     else if (is_kw("void")) { next(); t = TY_VOID; }
     else if (cur()->kind == TK_IDENT) {
@@ -1731,9 +1855,9 @@ static void emit_struct_list_inits(int ty) {
     if (!is_struct_ty(ty)) return;
     StructDef *sd = &g_structs[struct_of(ty)];
     for (int i = 0; i < sd->nfields; i++) {
-        if (sd->ftype[i] == TY_LIST) {
+        if (sd->ftype[i] == TY_LIST || sd->ftype[i] == TY_MAP) {
             emit1(OP_DUP);
-            emit1(OP_CALLN); emit32((uint32_t)NAT_LIST_NEW);
+            emit1(OP_CALLN); emit32((uint32_t)(sd->ftype[i] == TY_LIST ? NAT_LIST_NEW : NAT_MAP_NEW));
             emit1(OP_FSET); emit16((uint16_t)i);
         } else if (is_struct_ty(sd->ftype[i])) {
             int sub = struct_of(sd->ftype[i]);
@@ -1753,6 +1877,61 @@ static void parse_decl(void) {
     int ty = parse_type();
     int decl_const = g_type_const;
     if (ty == TY_VOID) die(line, "variable cannot be void");
+    /* C-style function-pointer declarator: ret (*name)(params) */
+    if (is_p("(") && peek(1)->kind == TK_PUNCT && strcmp(peek(1)->text, "*") == 0 &&
+        peek(2)->kind == TK_IDENT && peek(3)->kind == TK_PUNCT && strcmp(peek(3)->text, ")") == 0) {
+        next(); next();
+        char nm[64];
+        snprintf(nm, sizeof(nm), "%.63s", cur()->text);
+        next(); expect(")");
+        int pts[16];
+        int np = parse_fnptr_params(pts);
+        int sig = fnptr_sig_get(ty, np, pts);
+        if (is_static) {
+            char gtmp[160], gname[64];
+            const char *fn = g_out ? g_out->name : "fn";
+            snprintf(gtmp, sizeof(gtmp), "__static_%.40s_%.20s", fn, nm);
+            snprintf(gname, sizeof(gname), "%.63s", gtmp);
+            ns_prefix_def(gname, sizeof(gname), line);
+            if (find_global(gname) >= 0) die(line, "redefinition of static variable '%s'", nm);
+            globals = (Global *)realloc(globals, sizeof(Global) * (size_t)(nglob + 1));
+            snprintf(globals[nglob].name, sizeof(globals[nglob].name), "%s", gname);
+            globals[nglob].type = TY_FNPTR;
+            globals[nglob].sig = sig;
+            globals[nglob].idx = nglob;
+            globals[nglob].is_const = 0;
+            int gidx = nglob++;
+            GInit gi; memset(&gi, 0, sizeof(gi));
+            gi.gidx = gidx; gi.type = TY_FNPTR; gi.ival = 0;
+            if (is_p("=")) {
+                next();
+                if (is_p("&")) next();
+                if (cur()->kind != TK_IDENT) die(line, "static function pointer initializer must be a function name");
+                int ffi = func_find(cur()->text);
+                if (ffi < 0) die(line, "undefined function '%s'", cur()->text);
+                next();
+                gi.ival = ffi;
+            }
+            if (nginits < 512) ginits[nginits++] = gi;
+            int slot = add_local(nm, TY_FNPTR, line);
+            locals[slot].sig = sig; locals[slot].alias_gidx = gidx; locals[slot].used = 1;
+            expect(";");
+            return;
+        }
+        int slot = add_local(nm, TY_FNPTR, line);
+        locals[slot].sig = sig;
+        if (is_p("=")) {
+            next();
+            int et;
+            if (parse_expr(&et) < 0) return;
+            if (et != TY_FNPTR) die(line, "type mismatch in initializer of '%s': fnptr vs %s", nm, tyname(et));
+        } else {
+            emit_push_i64(0);
+        }
+        emit1(OP_STORE); emit16((uint16_t)slot);
+        expect(";");
+        return;
+    }
     for (;;) {
         if (cur()->kind != TK_IDENT) die(cur()->line, "expected identifier in declaration");
         char name[64];
@@ -1771,6 +1950,7 @@ static void parse_decl(void) {
             globals[nglob].type = ty;
             globals[nglob].idx = nglob;
             globals[nglob].is_const = 0;
+            globals[nglob].sig = -1;
             int gidx = nglob++;
             GInit gi; memset(&gi, 0, sizeof(gi));
             gi.gidx = gidx; gi.type = ty;
@@ -1876,6 +2056,20 @@ static void parse_decl(void) {
                 emit1(OP_PUSH); emit32((uint32_t)g_structs[struct_of(ty)].nfields);
                 emit1(OP_NEWOBJ);
                 emit_struct_list_inits(ty);
+            }
+            emit1(OP_STORE); emit16((uint16_t)slot);
+            if (is_p(",")) { next(); continue; }
+            break;
+        }
+        if (ty == TY_MAP) {
+            if (is_p("[")) die(line, "map variables cannot be sized with []");
+            if (is_p("=")) {
+                next();
+                int et;
+                if (parse_expr(&et) < 0) return;
+                if (et != TY_MAP) die(line, "type mismatch in initializer of '%s': map vs %s", name, tyname(et));
+            } else {
+                emit1(OP_CALLN); emit32((uint32_t)NAT_MAP_NEW);
             }
             emit1(OP_STORE); emit16((uint16_t)slot);
             if (is_p(",")) { next(); continue; }
@@ -2564,7 +2758,7 @@ static void parse_stmt_inner(void) {
     mark_line(line);
     if (is_kw("try")) { parse_try_stmt(); return; }
     if (is_p("{")) { parse_block(); return; }
-    if (is_kw("int") || is_kw("string") || is_kw("bool") || is_kw("strings") || is_kw("const") || is_kw("double") || is_kw("list") || is_kw("static") || stmt_starts_struct_decl()) { parse_decl(); return; }
+    if (is_kw("int") || is_kw("string") || is_kw("bool") || is_kw("strings") || is_kw("const") || is_kw("double") || is_kw("list") || is_kw("map") || is_kw("static") || stmt_starts_struct_decl()) { parse_decl(); return; }
     if (is_kw("if")) {
         next(); expect("(");
         int t;
@@ -2608,7 +2802,7 @@ static void parse_stmt_inner(void) {
         int saved_fn = nlocals;
         g_scope_cur++;
         next(); expect("(");
-        if (is_kw("int") || is_kw("string") || is_kw("bool") || is_kw("strings") || is_kw("const") || is_kw("double") || is_kw("list") || is_kw("static")) parse_decl();
+        if (is_kw("int") || is_kw("string") || is_kw("bool") || is_kw("strings") || is_kw("const") || is_kw("double") || is_kw("list") || is_kw("map") || is_kw("static")) parse_decl();
         else if (!is_p(";")) { if (!try_parse_assign()) { int t; parse_expr(&t); emit1(OP_POP); } expect(";"); }
         else expect(";");
         uint32_t top = here();
@@ -2855,6 +3049,26 @@ static void parse_function(int rettype) {
         } else {
             for (;;) {
                 int ty = parse_type();
+                int psig = -1;
+                if (is_p("(") && peek(1)->kind == TK_PUNCT && strcmp(peek(1)->text, "*") == 0 &&
+                    peek(2)->kind == TK_IDENT && peek(3)->kind == TK_PUNCT && strcmp(peek(3)->text, ")") == 0) {
+                    next(); next();
+                    char pn2[64];
+                    snprintf(pn2, sizeof(pn2), "%.63s", cur()->text);
+                    next(); expect(")");
+                    int pts[16];
+                    int np = parse_fnptr_params(pts);
+                    psig = fnptr_sig_get(ty, np, pts);
+                    ty = TY_FNPTR;
+                    int slot = add_local(pn2, ty, line);
+                    locals[slot].sig = psig;
+                    locals[slot].used = 1;
+                    if (slot != nparams) die(line, "internal param slot mismatch");
+                    if (nparams < 16) funcs[fi].ptypes[nparams] = ty;
+                    nparams++;
+                    if (is_p(",")) { next(); continue; }
+                    break;
+                }
                 if (cur()->kind != TK_IDENT) die(cur()->line, "expected parameter name");
                 char pn[64];
                 snprintf(pn, sizeof(pn), "%.63s", cur()->text);
@@ -2909,6 +3123,40 @@ static void parse_function(int rettype) {
 
 static void parse_global(int ty) {
     int line = cur()->line;
+    if (is_p("(") && peek(1)->kind == TK_PUNCT && strcmp(peek(1)->text, "*") == 0 &&
+        peek(2)->kind == TK_IDENT && peek(3)->kind == TK_PUNCT && strcmp(peek(3)->text, ")") == 0) {
+        /* global function pointer: int (*fp)(int, int) [= func]; */
+        next(); next();
+        char nm[64];
+        snprintf(nm, sizeof(nm), "%.63s", cur()->text);
+        next(); expect(")");
+        int pts[16];
+        int np = parse_fnptr_params(pts);
+        int sig = fnptr_sig_get(ty, np, pts);
+        ns_prefix_def(nm, sizeof(nm), line);
+        if (find_global(nm) >= 0) die(line, "redefinition of global variable '%s'", nm);
+        globals = (Global *)realloc(globals, sizeof(Global) * (size_t)(nglob + 1));
+        snprintf(globals[nglob].name, sizeof(globals[nglob].name), "%s", nm);
+        globals[nglob].type = TY_FNPTR;
+        globals[nglob].sig = sig;
+        globals[nglob].idx = nglob;
+        globals[nglob].is_const = g_type_const;
+        int gidx = nglob++;
+        GInit gi; memset(&gi, 0, sizeof(gi));
+        gi.gidx = gidx; gi.type = TY_FNPTR; gi.ival = 0;
+        if (is_p("=")) {
+            next();
+            if (is_p("&")) next();
+            if (cur()->kind != TK_IDENT) die(line, "global function pointer initializer must be a function name");
+            int ffi = func_find(cur()->text);
+            if (ffi < 0) die(line, "undefined function '%s'", cur()->text);
+            next();
+            gi.ival = ffi;
+        }
+        if (nginits < 512) ginits[nginits++] = gi;
+        expect(";");
+        return;
+    }
     if (cur()->kind != TK_IDENT) die(cur()->line, "expected name");
     char name[64];
     strncpy(name, cur()->text, 63); name[63] = 0;
@@ -2969,6 +3217,7 @@ static void parse_global(int ty) {
         globals = (Global *)realloc(globals, sizeof(Global) * (size_t)(nglob + 1));
         snprintf(globals[nglob].name, sizeof(globals[nglob].name), "%s", name);
         globals[nglob].type = si >= 0 ? structarr_ty(si) : gty;
+        globals[nglob].sig = -1;
         globals[nglob].idx = nglob;
         globals[nglob].is_const = g_type_const;
         int gidx = nglob++;
@@ -2995,6 +3244,7 @@ static void parse_global(int ty) {
         globals = (Global *)realloc(globals, sizeof(Global) * (size_t)(nglob + 1));
         snprintf(globals[nglob].name, sizeof(globals[nglob].name), "%s", name);
         globals[nglob].type = TY_LIST;
+        globals[nglob].sig = -1;
         globals[nglob].idx = nglob;
         globals[nglob].is_const = g_type_const;
         int gidx = nglob++;
@@ -3004,9 +3254,26 @@ static void parse_global(int ty) {
         expect(";");
         return;
     }
+        if (ty == TY_MAP) {
+        if (is_p("[")) die(line, "map variables cannot be sized with []");
+        if (is_p("=")) die(line, "global map initializer is not supported");
+        globals = (Global *)realloc(globals, sizeof(Global) * (size_t)(nglob + 1));
+        snprintf(globals[nglob].name, sizeof(globals[nglob].name), "%s", name);
+        globals[nglob].type = TY_MAP;
+        globals[nglob].sig = -1;
+        globals[nglob].idx = nglob;
+        globals[nglob].is_const = g_type_const;
+        int gidx = nglob++;
+        GInit gi; memset(&gi, 0, sizeof(gi));
+        gi.gidx = gidx; gi.type = TY_MAP;
+        if (nginits < 512) ginits[nginits++] = gi;
+        expect(";");
+        return;
+    }
     globals = (Global *)realloc(globals, sizeof(Global) * (size_t)(nglob + 1));
     snprintf(globals[nglob].name, sizeof(globals[nglob].name), "%s", name);
     globals[nglob].type = ty;
+    globals[nglob].sig = -1;
     globals[nglob].idx = nglob;
     globals[nglob].is_const = g_type_const;
     int gidx = nglob++;
@@ -3136,7 +3403,9 @@ static void build_init_function(void) {
             }
         } else if (g->type == TY_LIST) {
             emit1(OP_CALLN); emit32((uint32_t)NAT_LIST_NEW);
-        } else if (g->type == TY_INT || g->type == TY_FLOAT || is_ptr_ty(g->type)) {
+        } else if (g->type == TY_MAP) {
+            emit1(OP_CALLN); emit32((uint32_t)NAT_MAP_NEW);
+        } else if (g->type == TY_INT || g->type == TY_FLOAT || g->type == TY_FNPTR || is_ptr_ty(g->type)) {
             emit_push_i64(g->ival);
         } else {
             emit1(OP_PUSHS); emit32(const_idx(g->sval));

@@ -49,7 +49,7 @@ static const struct { const char *name; int op; int type; } ops[] = {
     {"bor", OP_BOR, 0}, {"bnot", OP_BNOT, 0}, {"bxor", OP_BXOR, 0}, {"shl", OP_SHL, 0}, {"shr", OP_SHR, 0}, {"eq", OP_EQ, 0}, {"ne", OP_NE, 0},
     {"lt", OP_LT, 0}, {"le", OP_LE, 0}, {"gt", OP_GT, 0}, {"ge", OP_GE, 0},
     {"lnot", OP_LNOT, 0}, {"jmp", OP_JMP, 4}, {"jz", OP_JZ, 4}, {"jnz", OP_JNZ, 4},
-    {"call", OP_CALL, 3}, {"calln", OP_CALLN, 3}, {"ret", OP_RET, 0}, {"newarr", OP_NEWARR, 0},
+    {"call", OP_CALL, 3}, {"calln", OP_CALLN, 3}, {"calli", OP_CALLI, 3}, {"ret", OP_RET, 0}, {"newarr", OP_NEWARR, 0},
     {"aload", OP_ALOAD, 0}, {"astore", OP_ASTORE, 0}, {"alen", OP_ALEN, 0}, {"halt", OP_HALT, 0},
     {NULL, 0, 0}
 };

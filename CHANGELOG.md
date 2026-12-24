@@ -1,5 +1,39 @@
 # Changelog
 
+## v2.7.0
+
+语言能力、共享库导出、工具链与性能的整批升级。
+
+### 语言 / 运行时
+- **函数指针**（`int (*fp)(int, int) = add;`）：局部、全局、参数、`static` 局部声明；函数名或 `&fn` 作为值；
+  `fp(a, b)` 间接调用（字节码新指令 `OP_CALLI`，CYB v12，VM / JIT x64 / JIT arm64 / AOT 全部实现）；
+  `==` 比较函数指针；函数指针参数可传回调；类型/参数个数编译期检查，运行期检查函数索引与实参个数。
+- **内建 `map`**：字符串键到 64 位整数的开放寻址哈希表（FNV-1a），`map_new/map_set/map_get/map_has/map_del/map_len/map_keys/map_clear`
+  （NAT 103–110），GC 自动回收（键为独立副本，值参与标记）；三后端一致。
+- **macOS GUI 窗口后端**：通过动态 Objective-C 运行时（objc_msgSend / NSApplication / NSWindow / 自定义 NSView 子类绘制）
+  实现 `gui_open/clear/rect/text/flush/close`；`gui_alert` 在 Linux/BSD 使用 xmessage/zenity 回退。
+- 运行期 GC 轮询改为 `cyanrt_gc_pending_flag` 守卫（AOT/JIT/VM 只在有待回收对象时才调用 `cyanrt_gc_poll`），
+  热点路径少一次函数调用；`rt_format` 小结果走栈缓冲，避免每次调用的堆分配；AOT/JIT 浮点内联保持不变。
+
+### AOT / 链接
+- `cyanaot --lib [--export a,b] [--header out.h] -o libx.so`：生成共享库（`-shared -fPIC`）与 C 头文件，
+  导出 `int64_t cyan_<name>(int64_t a0, ...)` 包装（自动初始化常量池/全局/GC 根），可从 C 宿主直接调用。
+- `cyanaot --target <triple>`：选择 `<triple>-gcc` 交叉编译器（如 `aarch64-linux-gnu`）。
+- `cyanaot -g/--debug`：在生成的 C 中插入 `#line` 指令并传 `-g`，ELF 含源码行号调试信息。
+- 运行时代码生成：`cyan_lib_init()` 供共享库使用；`.cyb` 版本升至 12。
+
+### 工具链
+- `cyanfmt`：源码格式化（缩进、空白、`--check`、`-i`）。
+- `cyanlint`：编译器诊断（`cyanc --check`）+ 风格检查，`--strict`、`--json`。
+- `cyanrepl`：交互式 REPL（跨输入保持声明与语句状态，表达式自动求值打印）。
+- `cyanlsp`：stdio LSP 服务器（诊断发布、关键字/内建补全、悬停）。
+- `editors/vscode`：VSCode 扩展（TextMate 语法、括号/缩进配置）。
+- `docs/manual.md`（使用手册）与 `docs/tools.md`（工具说明）。
+
+### 测试
+- 新增 `tests/cases/fnptr.cy`、`tests/cases/map.cy`（三后端比对）；
+  `tests/run_tests.sh` 增加 cyanfmt / cyanlint / cyanrepl / `cyanaot --lib`（含 C 宿主调用）端到端检查；共 98 项。
+
 ## v2.6.1
 
 浮点原生代码生成（AOT 与 JIT 的 x86_64 / AArch64 三个后端）。

@@ -1,4 +1,4 @@
-# Cyan 字节码规范（CYB v11）
+# Cyan 字节码规范（CYB v12）
 
 Cyan 程序以 `.cyb` 文件分发，由 `cyanvm`（解释器 / JIT）执行，或由 `cyanaot` 翻译为原生可执行文件。
 本文档描述文件格式、指令集与运行时 ABI —— 它们共同构成 `1.0` 版的稳定接口。
@@ -80,6 +80,7 @@ Cyan 程序以 `.cyb` 文件分发，由 `cyanvm`（解释器 / JIT）执行，�
 | 0x2a | `jnz rel32` | i32 | 弹出；非 0 则跳转 |
 | 0x30 | `call fidx` | u32 | 调用函数：参数按顺序自栈底向栈顶，弹出参数并压入返回值 |
 | 0x31 | `calln nidx` | u32 | 调用原生函数（见 §4）：弹出 `cyanrt_argc[nidx]` 个参数并压入返回值 |
+| 0x33 | `calli argc` | u32 | 间接调用：栈上依次为 `argc` 个实参和函数索引（栈顶）；弹出函数索引后调用 `fi` 并压入返回值 |
 | 0x32 | `ret` | | 弹出栈顶作为返回值并返回（栈空返回 0） |
 | 0x40 | `newarr` | | pop 长度 n → push 新数组（元素清零） |
 | 0x41 | `aload` | | pop 下标 i, pop 数组 a → push a[i]（越界 trap） |
@@ -219,8 +220,16 @@ Cyan 程序以 `.cyb` 文件分发，由 `cyanvm`（解释器 / JIT）执行，�
 | 100 | `format` | 2 | string（fmt, tag/value list；%d %s %f %g %x %c %%） |
 | 101 | `str_set` | 3 | string（写入 s[i] 后返回可能已复制的新句柄） |
 | 102 | `ffi_invoke` | 3 | int/double bits（fn, args list, want_double；混合 GP/FP 参数 + 可变参数） |
+| 103 | `map_new` | 0 | map 句柄（字符串键 → i64 值的哈希表，GC 管理） |
+| 104 | `map_set` | 3 | 1（map, key, val） |
+| 105 | `map_get` | 2 | val（不存在返回 0；map, key） |
+| 106 | `map_has` | 2 | 1 / 0 |
+| 107 | `map_del` | 2 | 1（删除成功）/ 0 |
+| 108 | `map_len` | 1 | int |
+| 109 | `map_keys` | 1 | list（字符串句柄） |
+| 110 | `map_clear` | 1 | 0 |
 
-参数个数由 `cyanrt_argc[103]`（`NAT_COUNT`）给出，解释器、JIT 与 AOT 读取同一张表。
+参数个数由 `cyanrt_argc[111]`（`NAT_COUNT`）给出，解释器、JIT 与 AOT 读取同一张表。
 调用约定：参数在栈上按从左到右排列（最左参数在栈较低处），返回值由运行时压栈。
 
 ## 5. 函数调用约定
@@ -234,6 +243,10 @@ Cyan 程序以 `.cyb` 文件分发，由 `cyanvm`（解释器 / JIT）执行，�
     并为每个函数生成递归计数包装器；若最坏帧过大，上限会自动下调以适配 C 栈。
 - JIT（`cyanjit_x64.c` / `cyanjit_arm64.c`）在进程内把字节码翻译为机器码；无法编译的函数回退解释器；
   设置 `CYAN_JIT=0` 可强制纯解释执行。
+- AOT（`cyanaot`）常用选项：`-g`（在生成的 C 里插入 `#line` 并给 C 编译器加 `-g`，ELF 带源码行调试信息）、
+  `--target <triple>`（使用 `<triple>-gcc` 交叉编译，如 `aarch64-linux-gnu`）、
+  `--lib [--export a,b] [--header out.h]`（生成共享库 `.so` 与 C 头文件，导出 `cyan_<name>(int64_t …)` 包装函数）、
+  `--emit-c out.c`、`--keep-c`。
 - AOT（`cyanaot`）把每个函数翻译成一个 C 函数（`fnbody_<i>` + 深度检查包装 `fn_<i>`），默认用 `-O3` 编译
   （`CYAN_AOT_OPT` 可覆盖，支持空格分隔的多个开关如 `CYAN_AOT_OPT="-O3 -flto"`），附带内嵌的运行时源码编译成本机 ELF；
   浮点算术/比较/转换（`FADD … DOUBLE_TO_INT`）直接生成 C `double` 表达式内联，不经 `cyanrt_native`；生成的程序先把常量池包装成字符串句柄，
@@ -241,7 +254,7 @@ Cyan 程序以 `.cyb` 文件分发，由 `cyanvm`（解释器 / JIT）执行，�
 
 ## 6. 版本与兼容性
 
-- 魔数 `CYAN` + 版本 11 的文件由 2.6 及之后所有工具互认（v2 增加行号表，v3 增加结构体/指针指令，v4 起不新增指令，原生辅助表逐步扩到 103 项：64 浮点 / 79 list / 83 错误 / 84 struct 复制 / 91 FFI / 99 GUI / 100 err_die / 101 format / 102 str_set / 103 ffi_invoke）；
+- 魔数 `CYAN` + 版本 12 的文件由 2.7 及之后所有工具互认（v2 增加行号表，v3 增加结构体/指针指令，v12 增加间接调用 `calli`；原生辅助表扩到 111 项：50–63 浮点 / 64–78 list / 79–82 错误 / 83 struct 复制 / 84–90 FFI / 91–98 GUI / 99 err_die / 100 format / 101 str_set / 102 ffi_invoke / 103–110 map）；
   旧版本文件会被以 `unsupported version N` 拒绝。
 - 新增指令或改变原生函数编号需要提升版本号。
 - 前身 AetherRT 的 `AEBC` 字节码与本规范不兼容（加载器会明确拒绝）。
