@@ -108,7 +108,10 @@ enum {
     NAT_GUI_FLUSH = 97,   /* gui_flush()              -> 0 */
     NAT_GUI_ALERT = 98,   /* gui_alert(title, msg)    -> int (1 ok / 0 unsupported) */
     NAT_ERR_DIE = 99,     /* err_die(): if a pending error remains at exit, print it and exit(1) */
-    NAT_COUNT = 100
+    NAT_FORMAT = 100,     /* format(fmt, tag/value list) -> string (%d %s %f %g %x %c %%) */
+    NAT_STR_SET = 101,    /* s[i] = c: returns (possibly copied) string handle */
+    NAT_FFI_INVOKE = 102, /* ffi_invoke(fn, args_list, want_double) -> int/double bits (mixed ints+doubles, variadic) */
+    NAT_COUNT = 103
 };
 
 /* Arity of each native, indexed by NAT_*. */

@@ -7,7 +7,7 @@ Cyan 是静态类型、面向过程的编译型语言：源码（`.cy`）由 `cy
 ## 1. 词法
 
 - 标识符：`[A-Za-z_][A-Za-z0-9_]*`
-- 关键字：`int string strings void bool const if else while for do switch case default return break continue true false double struct list try catch namespace`
+- 关键字：`int string strings void bool const static if else while for do switch case default return break continue true false struct double list try catch namespace enum`
 - 整数字面量：十进制、十六进制 `0x1F`（大小写均可）；表示范围为完整 64 位整数
   （十进制最大 `9223372036854775807`，十六进制最多 16 位并按 64 位补码解释，如 `0xFFFFFFFFFFFFFFFF` = `-1`）
 - 字符字面量：`'A'`、`'\n'`、`'\t'`、`'\r'`、`'\0'`、`'\\'`、`'\''`、`'\"'`、`'\xHH'`（值为字符码，即 `int`）
@@ -42,15 +42,15 @@ Cyan 是静态类型、面向过程的编译型语言：源码（`.cy`）由 `cy
 | 类型 | 说明 |
 |---|---|
 | `int` | 64 位有符号整数（`OP_PUSH` 压入 i32 立即数；超出 i32 的常量由编译器用多条移位/加法指令拼出） |
-| `double` | 64 位 IEEE-754 双精度浮点（值仍占一个 64 位槽）。字面量形如 `1.5`、`0.25`、`1.0e3`、`2.5e-1`；运算 + - * / 与比较 < <= > >= == !=（不新增指令，全部由 CALLN 原生辅助实现）；**算术不允许与 `int` 混用**（需显式 `to_double(i)` / `double_to_int(x)`）；不支持 `%`、位运算、逻辑、条件判断与数组 |
+| `double` | 64 位 IEEE-754 双精度浮点（值仍占一个 64 位槽）。字面量形如 `1.5`、`0.25`、`1.0e3`、`1e3`、`2.5e-1`；运算 + - * / 与比较 < <= > >= == !=（不新增指令，全部由 CALLN 原生辅助实现）；**算术不允许与 `int` 混用**（需显式 `to_double(i)` / `double_to_int(x)`）；`double a[N]` 数组、`double a[] = {…}` 初始化、下标读写与复合赋值均可用 |
 | `bool` | `int` 的别名；`true` = 1，`false` = 0 |
-| `string` | 共享、**可变**的堆字符串缓冲区句柄：`+=` 原地追加（摊还 O(1)），`+` 新建字符串，`==`/`!=` 按内容比较；赋值共享同一缓冲区，需要独立副本用 `str_copy(s)`。**字符串字面量是只读的**（常量池共享）：对字面量（或仍指向字面量的别名）首次 `+=` 会先复制为独立可变副本，字面量本身不会被改写。字符串标量不支持 `s[i]`（编译期报错），取字节用 `char_at(s, i)` |
+| `string` | 共享、**可变**的堆字符串缓冲区句柄：`+=` 原地追加（摊还 O(1)），`+` 新建字符串，`==`/`!=` 按内容比较；赋值共享同一缓冲区，需要独立副本用 `str_copy(s)`。**字符串字面量是只读的**（常量池共享）：对字面量（或仍指向字面量的别名）首次 `+=` 会先复制为独立可变副本，字面量本身不会被改写。`s[i]` 读字符码（越界 -1），`s[i] = code` / `s[i] += n` 原地修改（字面量先复制为可变副本，返回新句柄写回变量） |
 | `strings` | 字符串数组（由 `str_split` 返回，`a[i]` 的类型是 `string`） |
-| `list` | **动态数组**（可增长，元素是任意 64 位槽，可存 int / double / string 句柄 / 结构体句柄）。`list xs;` 声明即创建空表；`xs[i]` 读元素（类型为 int 槽，字符串元素用 `list_get_str(xs, i)` 取回 `string`），`xs[i] = v` 赋值（只支持 `=`，复合赋值请用 `list_set`）。增长自动扩容（摊还 O(1) 均摊），句柄在扩容后保持有效；元素由 GC 追踪。`arr_len(xs)` 等价 `list_len(xs)` |
-| `Name arr[N]` | **结构体数组**（局部，`N` 为 1..1024 常量）：每个元素自动构造；`arr[i].f` 读写（含 `+=`、`++/--`）；可作 `Name arr[]` 函数参数（传数组句柄）。不支持全局结构体数组与数组初始化器 |
-| `int name[N]` | 局部/全局整数数组，长度 `N` 为编译期常量；`arr_len(a)` 取长度；下标越界（读或写）触发 runtime trap（见 §9） |
+| `list` | **动态数组**（可增长，元素是任意 64 位槽）。`list xs;` 即空表；`xs[i]` 读、`xs[i] = v` 写；增长自动扩容句柄不变；元素由 GC 追踪 |
+| `Name arr[N]` | **结构体数组**（局部与全局，`N` 为 1..1024 常量表达式）：元素自动构造；`Name arr[N] = {e1, e2}` / `= {…}` 初始化器（元素按值复制）；`arr[i].f` 读写（含 `+=`、`++/--`）；可作 `Name arr[]` 函数参数 |
+| `int name[N]` | 局部/全局整数数组，长度 `N` 为编译期常量表达式（字面量、`const int`、`enum` 值、算术表达式）；支持 `int a[N] = {1,2,3}` 与 `int a[] = {…}`（元素可为任意表达式）；`arr_len(a)` 取长度；越界 trap（见 §9） |
 | `string name[N]` | 局部字符串数组（类型记为 `strings`，`a[i]` 为 `string`） |
-| `struct Name { type field; ... };` | 扁平结构体（顶层声明，最多 32 个字段）：字段类型可为 `int` / `double` / `string` / `list` / 指针；`Name x;` 自动构造（字段清零，`list` 字段自动初始化为空表）；字段不支持嵌套结构体（可存指向结构体的指针）。**赋值/初始化复制对象**（`P b = a;`、`b = a;` 后修改 `b` 不影响 `a`）；作为函数实参/返回值仍是句柄 |
+| `struct Name { type field; ... };` | 结构体（顶层声明，最多 32 个字段）：字段类型可为 `int` / `double` / `string` / `list` / 另一结构体（按值嵌套）/ 指针；`Name x;` 自动构造（`list` 字段自动空表、嵌套结构体字段自动递归构造）；`a.b.c` 与 `p->b.c` 嵌套字段读写；**赋值/初始化复制对象**（`P b = a;`、`b = a;`、`c.db = db`） |
 | `T *p` 指针 | 指向 `int` / `string` / 结构体（`Pt *p`）的指针；`&x` 取变量地址（局部/全局），`*p` 读写，`p->f` 访问结构体字段。指针与结构体块由 GC 统一管理（不移动） |
 | `void` | 仅用于函数返回类型 |
 
@@ -136,8 +136,16 @@ int cs = ffi_to_cstr("hello");
 print(ffi_call(fn, cs));                   // 5
 ffi_free(cs);
 ```
-- 仅支持 **整数/指针实参（≤6 个）与整数/指针返回值**；浮点实参/返回、按值结构体、可变参数函数不支持。
-- 返回值是 C `int`（32 位）的函数用 `ffi_call_i32`（符号扩展，`strcmp` 等返回负数才正确）；返回 `long`/指针用 `ffi_call`。
+```c
+// 混合参数 + 浮点返回 + 可变参数（printf 类）
+int h = ffi_open("");
+int printfp = ffi_sym(h, "printf");
+ffi_invoke(printfp, "[%d] %s %.2f\n", 7, "str", 3.14159);   // 返回 int
+int lb = ffi_open("libm.so.6");
+double p = ffi_invoke_d(ffi_sym(lb, "pow"), 2.0, 10.0);    // 返回 double（1024.0）
+```
+- `ffi_invoke(fn, args...)` / `ffi_invoke_d(fn, args...)`：动态调用任意 C 函数，实参可为 `int`/指针、`string`（自动转 `char*`）、`double`，最多 6 个整数/指针 + 8 个浮点寄存器参数；**支持可变参数函数**（x86_64 SysV 需要 `%al`=向量寄存器个数，运行时用汇编 trampoline 设置；AArch64 按 AAPCS64 独立分配 GP/FP 寄存器）。`ffi_invoke` 取 int/指针返回值，`ffi_invoke_d` 取 `double` 返回值。
+- `ffi_call(fn [, a1..a6])`：快路径，纯整数/指针实参（≤6）与整数/指针返回值；`ffi_call_i32` 用于返回 C `int`（32 位）的函数（符号扩展，`strcmp` 等返回负数时正确）。
 - 失败（`dlopen`/`dlsym` 找不到）不 trap，而是设置 pending error，`ffi_err()` 取消息（也可配合 `try/catch`）。
 - AOT 产物以动态链接方式调用系统 libc（glibc ≥ 2.34 / musl 均自带 `dlopen`）。
 
@@ -212,7 +220,7 @@ int main() {
 - 顶层 `namespace Name { ... }` 内可放函数、结构体、全局变量（常量/普通）；它们的内部名字自动变为 `Name::name`，因此不同命名空间里的同名 `helper`、同名 `Point` 可以共存；同名的多个 `namespace Name { ... }` 块会合并到同一命名空间。
 - 引用：`Name::name`（函数调用、全局常量读取、结构体类型、`&obj` 等）。同一命名空间块内，**未限定名优先解析为本命名空间成员**（结构体、函数、全局变量查找都会回退到当前命名空间），找不到时再按全局名查找；局部变量始终遮蔽同名成员。
 - `struct` 名在命名空间内定义后，全局作用域必须用 `Name::Struct`；在块内可直接写 `Struct`。
-- 限制：不支持嵌套 `namespace`；不支持直接对限定全局变量赋值（如 `liba::g = 5`），请在命名空间内提供 setter/bump 函数；`main` 不能放在命名空间里。
+- 嵌套命名空间：`namespace a { namespace b { ... } }` 内成员名 `a::b::name`；支持三级及以上 `a::b::c::f()`；限定全局变量的读写与复合赋值/自增（`liba::g = 5`、`liba::g += 2`、`liba::g++`）。
 
 ## 8. 内建函数
 

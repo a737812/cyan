@@ -30,7 +30,9 @@ Hello, Cyan!
 - **结构体数组与 `list` 字段**：`P arr[4];` 元素自动构造、`arr[i].f` 读写；结构体 `list` 字段自动初始化空表；`P b = a;` 赋值按值复制（不再是别名）
 - **图形界面 `gui_*`**：`gui_open/clear/rect/text/flush/poll/close/alert` 单窗口即时模式 API（Linux X11、Windows GDI、macOS alert），运行时动态绑定无需系统头文件，无显示时安全返回 0
 - **FFI（C ABI 动态调用）**：`ffi_open`/`ffi_sym`/`ffi_call`/`ffi_call_i32`/`ffi_to_cstr`/`ffi_from_cstr`/`ffi_free`/`ffi_err` —— dlopen 任意共享库，最多 6 个整数/指针实参的 C 函数调用；失败走可恢复错误
-- **标准库分层 + 包管理器**：`lib/std/`（`std_str` `std_math` `std_list` `std_io` `std_os`，`#include <std.cy>`）、`cypm`（`init/pack/add/remove/install/list/build/run`，`.cypkg` 包 + `cyan.json` + `vendor/`）
+- **语言完备性**：`enum`、`const int` 常量折叠（数组大小/全局初始化/`enum` 值）、数组初始化器（`int a[N]={…}` / `a[]={…}`，支持 int/string/double/struct）、`format("%d-%s %f", …)`、按值嵌套结构体（`a.b.c`）、`static` 局部变量、字符串下标读写 `s[i]=c`、`double` 数组、全局结构体数组、嵌套命名空间与限定全局变量赋值、未使用变量警告
+- **FFI 扩展**：`ffi_invoke` / `ffi_invoke_d` 支持混合 int/指针/string/double 实参（≤6 GP + 8 FP 寄存器）、`double` 返回值和可变参数函数（printf 类）
+- **标准库分层 + 在线包管理器**：`lib/std/`（`std_str` `std_math` `std_list` `std_io` `std_os`，`#include <std.cy>`）、`cypm`（在线注册表 `cyan-packages`、semver 回溯求解、传递依赖、`vendor/lock.json`；`init/pack/add/remove/install/list/search/build/run/index`）
 - **命名空间 `namespace`**：`namespace liba { ... }` 内的函数/结构体/全局变为 `liba::name`，多库同名 `helper` 共存，支持 `liba::Point p;` 限定类型与块内自动解析
 - **可恢复错误处理**：`try { ... } catch (e) { ... }` + `throw(msg)`（立即中止当前函数）；未捕获错误以退出码 1 结束并输出 `cyan: uncaught error: …`；失败的 I/O 调置 pending error，编译器在 try 体内每条语句后插检查跳 catch；`err_get()/err_msg()/err_clear()` 可手动检查；fatal trap（除零/越界/空指针）仍终止程序
 - **动态数组 `list`**：可增长列表（`list_push/pop/get/set/insert/remove/len/contains/sort/reverse/clear/join/clone`），句柄扩容后稳定，元素受 GC 追踪，可作为全局/函数参数/返回值/结构体字段

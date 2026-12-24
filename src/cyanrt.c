@@ -128,6 +128,9 @@ const unsigned char cyanrt_argc[NAT_COUNT] = {
     /* 97 GUI_FLUSH    */ 0,
     /* 98 GUI_ALERT    */ 2,
     /* 99 ERR_DIE      */ 0,
+    /* 100 FORMAT       */ 2,
+    /* 101 STR_SET       */ 3,
+    /* 102 FFI_INVOKE    */ 3,
 };
 
 void cyanrt_init(int argc, char **argv) {
@@ -1280,6 +1283,139 @@ int64_t rt_gui_alert(int64_t titleh, int64_t msgh) {
 #endif
 }
 
+/* format(): compiler builds a list of (tag, value) pairs (tag 1=int, 2=string,
+ * 3=double) and passes it with the format string. Supports %d %s %f %g %x %c %%. */
+int64_t rt_format(int64_t fmth, int64_t bufh) {
+    const char *f = sdata(fmth);
+    int64_t *h = list_head(bufh);
+    int64_t *d = list_data(h);
+    int64_t np = h[0] / 2;
+    rt_size_t cap = 256, n = 0;
+    char *out = (char *)malloc(cap);
+    if (!out) cyanrt_trap("out of memory");
+    int64_t pi = 0;
+#define FMT_APPEND(str, len) do { \
+        rt_size_t _l = (rt_size_t)(len); \
+        while (n + _l + 1 > cap) { cap *= 2; out = (char *)realloc(out, cap); if (!out) cyanrt_trap("out of memory"); } \
+        memcpy(out + n, (str), _l); n += _l; } while (0)
+    for (const char *p = f; *p; p++) {
+        if (*p != '%') { FMT_APPEND(p, 1); continue; }
+        p++;
+        if (*p == '%') { FMT_APPEND("%", 1); continue; }
+        if (*p == 0) break;
+        int64_t tag = 0, val = 0;
+        if (pi < np) { tag = d[2 * pi]; val = d[2 * pi + 1]; pi++; }
+        (void)tag;
+        char tmp[128];
+        if (*p == 's') {
+            const char *sv = sdata(val);
+            FMT_APPEND(sv, strlen(sv));
+            continue;
+        }
+        int len = 0;
+        if (*p == 'd') len = snprintf(tmp, sizeof(tmp), "%lld", (long long)val);
+        else if (*p == 'f') len = snprintf(tmp, sizeof(tmp), "%.6f", rt_dbits_to_d(val));
+        else if (*p == 'g') len = snprintf(tmp, sizeof(tmp), "%.15g", rt_dbits_to_d(val));
+        else if (*p == 'x') len = snprintf(tmp, sizeof(tmp), "%llx", (unsigned long long)val);
+        else if (*p == 'c') { tmp[0] = (char)val; len = 1; }
+        else { tmp[0] = '%'; tmp[1] = *p; len = 2; }
+        if (len > 0) FMT_APPEND(tmp, len);
+    }
+#undef FMT_APPEND
+    int64_t res = str_from_buf(out, n);
+    free(out);
+    return res;
+}
+
+/* s[i] = ch: literal/read-only strings are copied first; the (new) handle is
+ * returned so the compiler can store it back into the variable. */
+int64_t rt_str_set(int64_t h, int64_t idx, int64_t ch) {
+    CStr *s = S(h);
+    if (!s || !s->data) cyanrt_trap("null string dereference");
+    if (idx < 0 || idx >= s->len) cyanrt_trap("string index out of bounds");
+    if (s->ro) { int64_t nh = str_from_buf(s->data, (rt_size_t)s->len); s = S(nh); h = nh; }
+    s->data[idx] = (char)ch;
+    return h;
+}
+
+/* Dynamic FFI call with mixed integer/pointer and double arguments (up to 6 GP
+ * + 8 FP registers, variadic-capable).  x86_64 needs a small trampoline so
+ * %al = number of vector registers (required by the SysV varargs ABI); on
+ * AArch64 the plain C prototype works because GP and FP argument registers
+ * are allocated independently. */
+#if (defined(__x86_64__) || defined(__amd64__)) && defined(__GNUC__) && !defined(__TINYC__)
+extern uint64_t cyan_ffi_call_x64(void *fn, const uint64_t *gp, const double *fp, int nfp, double *out_fp);
+__asm__(".text\n.globl cyan_ffi_call_x64\n.type cyan_ffi_call_x64,@function\n"
+        "cyan_ffi_call_x64:\n\t"
+        "pushq %rbp\n\tmovq %rsp, %rbp\n\t"
+        "pushq %r8\n\tpushq %r8\n\t"
+        "movq %rdi, %r10\n\t"
+        "movl %ecx, %eax\n\t"
+        "movsd 0(%rdx), %xmm0\n\tmovsd 8(%rdx), %xmm1\n\t"
+        "movsd 16(%rdx), %xmm2\n\tmovsd 24(%rdx), %xmm3\n\t"
+        "movsd 32(%rdx), %xmm4\n\tmovsd 40(%rdx), %xmm5\n\t"
+        "movsd 48(%rdx), %xmm6\n\tmovsd 56(%rdx), %xmm7\n\t"
+        "movq %rsi, %r11\n\t"
+        "movq 0(%r11), %rdi\n\tmovq 8(%r11), %rsi\n\t"
+        "movq 16(%r11), %rdx\n\tmovq 24(%r11), %rcx\n\t"
+        "movq 32(%r11), %r8\n\tmovq 40(%r11), %r9\n\t"
+        "call *%r10\n\t"
+        "movq -8(%rbp), %r11\n\t"
+        "testq %r11, %r11\n\t"
+        "jz 1f\n\t"
+        "movsd %xmm0, (%r11)\n\t"
+        "1:\n\t"
+        "leave\n\tret\n");
+static int64_t ffi_invoke_impl(uint64_t fn, const uint64_t *gp, const double *fp, int nfp, double *out_fp, int wantd) {
+    (void)wantd;
+    return (int64_t)cyan_ffi_call_x64((void *)(intptr_t)fn, gp, fp, nfp, out_fp);
+}
+#elif defined(__aarch64__) && defined(__GNUC__) && !defined(__TINYC__)
+static int64_t ffi_invoke_impl(uint64_t fn, const uint64_t *gp, const double *fp, int nfp, double *out_fp, int wantd) {
+    (void)nfp;
+    if (wantd) {
+        double (*fd)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
+                     double, double, double, double, double, double) =
+            (double (*)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
+                        double, double, double, double, double, double))(intptr_t)fn;
+        *out_fp = fd((int64_t)gp[0], (int64_t)gp[1], (int64_t)gp[2], (int64_t)gp[3], (int64_t)gp[4], (int64_t)gp[5],
+                     fp[0], fp[1], fp[2], fp[3], fp[4], fp[5]);
+        return 0;
+    }
+    uint64_t (*f)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
+                  double, double, double, double, double, double) =
+        (uint64_t (*)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
+                      double, double, double, double, double, double))(intptr_t)fn;
+    return (int64_t)f((int64_t)gp[0], (int64_t)gp[1], (int64_t)gp[2], (int64_t)gp[3], (int64_t)gp[4], (int64_t)gp[5],
+                      fp[0], fp[1], fp[2], fp[3], fp[4], fp[5]);
+}
+#else
+static int64_t ffi_invoke_impl(uint64_t fn, const uint64_t *gp, const double *fp, int nfp, double *out_fp, int wantd) {
+    int64_t (*f)(int64_t, int64_t, int64_t, int64_t) = (int64_t (*)(int64_t, int64_t, int64_t, int64_t))(intptr_t)fn;
+    (void)fp; (void)nfp; (void)out_fp; (void)wantd;
+    return f((int64_t)gp[0], (int64_t)gp[1], (int64_t)gp[2], (int64_t)gp[3]);
+}
+#endif
+
+int64_t rt_ffi_invoke(int64_t fn, int64_t listh, int64_t wantd) {
+    if (!fn) { rt_set_err("ffi_invoke: null function pointer"); return 0; }
+    int64_t *h = list_head(listh);
+    int64_t *d = list_data(h);
+    int64_t np = h[0] / 2;
+    uint64_t gp[6] = {0, 0, 0, 0, 0, 0};
+    double fp[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    int ni = 0, nf = 0;
+    for (int64_t i = 0; i < np; i++) {
+        int64_t tag = d[2 * i], val = d[2 * i + 1];
+        if (tag == 3) { if (nf < 8) fp[nf++] = rt_dbits_to_d(val); }
+        else if (ni < 6) gp[ni++] = (uint64_t)val;
+    }
+    double ret = 0.0;
+    int64_t r = ffi_invoke_impl((uint64_t)fn, gp, fp, nf, &ret, (int)wantd);
+    if (wantd) return rt_d_to_bits(ret);
+    return r;
+}
+
 int64_t cyanrt_native(int idx, const int64_t *a, int argc) {
     (void)argc;
     switch (idx) {
@@ -1423,6 +1559,9 @@ int64_t cyanrt_native(int idx, const int64_t *a, int argc) {
     case NAT_GUI_FLUSH: return rt_gui_flush();
     case NAT_GUI_ALERT: return rt_gui_alert(a[0], a[1]);
     case NAT_ERR_DIE: return rt_err_die();
+    case NAT_FORMAT: return rt_format(a[0], a[1]);
+    case NAT_STR_SET: return rt_str_set(a[0], a[1], a[2]);
+    case NAT_FFI_INVOKE: return rt_ffi_invoke(a[0], a[1], a[2]);
     case NAT_FILE_APPEND: {
         const char *path = sdata(a[0]);
         FILE *f = fopen(path, "ab");

@@ -175,19 +175,49 @@ echo "== package manager (cypm) =="
 if command -v python3 >/dev/null 2>&1 && [ -f "$ROOT/tools/cypm.py" ]; then
     P="$TMP/cypmtest"
     BINDIR="$(cd "$BIN" 2>/dev/null && pwd || echo "$BIN")"
-    mkdir -p "$P/libm/src" "$P/app/src"
-    printf '{"name":"mathx","version":"1.0.0"}\n' > "$P/libm/cyan.json"
-    printf 'namespace mathx {\n    int triple(int x) { return x * 3; }\n}\n' > "$P/libm/src/mathx.cy"
+    mkdir -p "$P/reg/packages" "$P/app"
+    # strutil 1.0.0 (no deps) + mathx 1.0.0 + mathx 1.1.0 (depends on strutil ^1.0.0)
+    mkdir -p "$P/s1/src" "$P/m0/src" "$P/m1/src"
+    printf '{"name":"strutil","version":"1.0.0"}\n' > "$P/s1/cyan.json"
+    printf 'namespace strutil {\n    string wrap(string s) { return "[" + s + "]"; }\n}\n' > "$P/s1/src/strutil.cy"
+    printf '{"name":"mathx","version":"1.0.0"}\n' > "$P/m0/cyan.json"
+    printf 'namespace mathx {\n    int triple(int x) { return x * 3; }\n}\n' > "$P/m0/src/mathx.cy"
+    printf '{"name":"mathx","version":"1.1.0","dependencies":{"strutil":"^1.0.0"}}\n' > "$P/m1/cyan.json"
+    printf '#include <strutil.cy>\nnamespace mathx {\n    int triple(int x) { return x * 3; }\n    string label(int x) { return strutil::wrap(to_str(triple(x))); }\n}\n' > "$P/m1/src/mathx.cy"
     cypm_ok=1
-    (cd "$P/libm" && CYAN_BIN="$BINDIR" python3 "$ROOT/tools/cypm.py" pack >/dev/null 2>"$P/err") || cypm_ok=0
+    (cd "$P/s1" && CYAN_BIN="$BINDIR" python3 "$ROOT/tools/cypm.py" pack >/dev/null 2>"$P/err") || cypm_ok=0
+    (cd "$P/m0" && CYAN_BIN="$BINDIR" python3 "$ROOT/tools/cypm.py" pack >/dev/null 2>>"$P/err") || cypm_ok=0
+    (cd "$P/m1" && CYAN_BIN="$BINDIR" python3 "$ROOT/tools/cypm.py" pack >/dev/null 2>>"$P/err") || cypm_ok=0
+    cp "$P/s1/dist/strutil-1.0.0.cypkg" "$P/m0/dist/mathx-1.0.0.cypkg" "$P/m1/dist/mathx-1.1.0.cypkg" "$P/reg/packages/"
+    # local HTTP registry server (tests the real network fetch + semver solver + transitive deps)
+    PORT="$(python3 - <<'PY'
+import socket
+s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()
+PY
+)"
+    cat > "$P/reg/index.json" <<IDX
+{"packages": {
+  "strutil": {"versions": {"1.0.0": {"url": "http://127.0.0.1:$PORT/packages/strutil-1.0.0.cypkg", "deps": {}}}},
+  "mathx": {"versions": {
+      "1.0.0": {"url": "http://127.0.0.1:$PORT/packages/mathx-1.0.0.cypkg", "deps": {}},
+      "1.1.0": {"url": "http://127.0.0.1:$PORT/packages/mathx-1.1.0.cypkg", "deps": {"strutil": "^1.0.0"}}}}
+}}
+IDX
+    (cd "$P/reg" && python3 -m http.server "$PORT" --bind 127.0.0.1 >/dev/null 2>&1) &
+    SRV=$!
+    sleep 1
     (cd "$P/app" && CYAN_BIN="$BINDIR" python3 "$ROOT/tools/cypm.py" init demo >/dev/null 2>>"$P/err") || cypm_ok=0
-    printf '#include <std.cy>\n#include <mathx.cy>\nint main() {\n    print(mathx::triple(14));\n    print(std_math::factorial(5));\n    return 0;\n}\n' > "$P/app/src/main.cy"
-    (cd "$P/app" && CYAN_BIN="$BINDIR" CYAN_RUNNER="${CYAN_RUNNER:-}" python3 "$ROOT/tools/cypm.py" add ../libm/dist/mathx-1.0.0.cypkg >/dev/null 2>>"$P/err") || cypm_ok=0
+    printf '#include <mathx.cy>\nint main() {\n    print(mathx::triple(14));\n    print(mathx::label(5));\n    return 0;\n}\n' > "$P/app/src/main.cy"
+    (cd "$P/app" && CYAN_BIN="$BINDIR" CYPM_REGISTRY="http://127.0.0.1:$PORT/index.json" python3 "$ROOT/tools/cypm.py" add "mathx@^1.0.0" >/dev/null 2>>"$P/err") || cypm_ok=0
     out="$(cd "$P/app" && CYAN_BIN="$BINDIR" CYAN_RUNNER="${CYAN_RUNNER:-}" python3 "$ROOT/tools/cypm.py" run 2>>"$P/err")" || cypm_ok=0
-    if [ "$cypm_ok" = 1 ] && [ "$out" = "$(printf '42\n120')" ]; then
-        ok; echo "  ok   cypm (pack/add/build/run)"
+    lockok=0
+    grep -q '"version": "1.1.0"' "$P/app/vendor/lock.json" 2>/dev/null && grep -q '"strutil"' "$P/app/vendor/lock.json" 2>/dev/null && lockok=1
+    kill "$SRV" 2>/dev/null || true
+    wait "$SRV" 2>/dev/null || true
+    if [ "$cypm_ok" = 1 ] && [ "$lockok" = 1 ] && [ "$out" = "$(printf '42\n[15]')" ]; then
+        ok; echo "  ok   cypm (registry add: semver resolve + transitive deps + build/run)"
     else
-        bad "cypm: output '$out' err: $(cat "$P/err" 2>/dev/null)"
+        bad "cypm: output '$out' lockok=$lockok err: $(cat "$P/err" 2>/dev/null)"
     fi
 else
     echo "  skip cypm (python3 not found)"

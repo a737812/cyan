@@ -1,5 +1,36 @@
 # Changelog
 
+## v2.6.0
+
+大批量消除能力缺口（豆包批次一/二 + FFI 扩展 + 真·在线包管理器）。
+
+### 语言
+- **`enum`**：`enum [Name] { A, B = 5, C };`，枚举值进入常量表（可用于数组大小、全局初始化、`switch case` 值、表达式）。
+- **常量折叠**：`const int N = <常量表达式>` 与枚举值可在任意常量表达式（`+ - * / %`、括号、一元负号、`~`）中使用；数组大小、全局初始化均用该求值器（`int a[N + 1]`）。`int g = 1 + 2 * 3;` 全局初始化可用。
+- **数组初始化器**：`int a[N] = {1, 2, 3}`、`int a[] = {1, 2}`（自动推断长度）、`string s[2] = {"a", "b"}`、`double xs[3] = {1.5, 2.5, 3.0}`（局部支持任意表达式元素）；全局 `int G[3] = {…}`、`double GD[3] = {…}`。支持尾部逗号。
+- **`format(fmt, ...)`**：`%d %s %f(%.6f) %g(%.15g) %x %c %%`，按实参类型分派，返回 `string`。
+- **嵌套结构体（按值）**：`struct Conf { Db db; int workers; };` 与 `a.b.c` / `p->b.c` 多级字段读写（含 `=`/`+=`/`++`），嵌套字段自动递归构造，结构体字段赋值复制。
+- **全局结构体数组** `P garr[3]`；**结构体数组初始化器** `P arr[2] = {a, b}` / `P arr[] = {…}`（元素按值复制）。
+- **`double` 数组**：`double a[3]`、`double a[] = {…}`、下标/复合赋值、`arr_len`；元素类型为 `double`（新类型 `TY_FARR`）。
+- **字符串下标读写**：`s[i]` 读字符码（越界 -1）；`s[i] = code`、`s[i] += n` 原地修改（字面量自动复制成可变副本并写回变量）。
+- **嵌套命名空间**：`namespace a { namespace b { ... } }` → `a::b::name`，任意级限定 `a::b::c::f()`；**限定全局变量赋值** `a::g = 9`、`+=`、`++`。
+- **`static` 局部变量**：`static int c = 0;`（也支持 `double`/`string` 字面量与 `list`），底层为隐藏全局 `__static_<func>_<name>`，跨调用保持状态。
+- **未使用变量警告**：`cyanc: <file>: warning: unused variable 'x'`（参数与 `_` 开头的名字不警告）。
+
+### FFI
+- **`ffi_invoke(fn, args...)` / `ffi_invoke_d(fn, args...)`**：混合 `int`/指针/`string`（自动 `ffi_to_cstr`）/`double` 实参（≤6 GP + 8 FP 寄存器），`double` 返回值，**支持可变参数函数**（`printf`/`snprintf` 等）。
+  - x86_64：内联汇编 trampoline，按 SysV 要求设置 `%al` = 向量寄存器个数；AArch64：AAPCS64 独立分配 GP/FP 寄存器，C 原型调用即可（`ffi_invoke_d` 用 `double` 返回原型）。
+
+### 包管理器 `cypm`（真在线注册表）
+- 在线注册表：默认 `https://api.github.com/repos/a737812/cyan-packages/contents/index.json`（仓库 `a737812/cyan-packages` 已上线，含 `strutil` 1.0.0/1.2.0、`mathx` 1.0.0/1.1.0（依赖 `strutil ^1.0.0`）/2.0.0），可用 `CYPM_REGISTRY` 覆盖。
+- **semver 回溯求解**（`^` `~` `>=` `<=` `>` `<` `=` `*`、空格/逗号组合约束）、**传递依赖**（读每个包自己的 `cyan.json`）、`vendor/lock.json` 锁定解析结果。
+- 新命令：`cypm add <name[@constraint]>`、`cypm search [term]`、`cypm index <dir>`；`list` 展示直接+传递依赖；`build` 自动加所有已安装包与 `lib/std` 的 `-I`。
+- 本地 `file:` 依赖仍可用（包开发时）。
+
+### 字节码（CYB v11）
+- 不新增指令；`NAT_COUNT` 100 → 103：`format(100) str_set(101) ffi_invoke(102)`。
+- 测试：88 项全过（新增 `lang_batch1` `format` `string_set_farr` `global_arrays` `nested_ns_static` `ffi_invoke` 及 cypm 在线解析端到端用例；移除已不再成立的 3 个旧错误用例 `double_array` `ns_nested` `str_index`）。
+
 ## v2.5.0
 
 标准库分层 + 包管理器（"能写软件"档第七步）。

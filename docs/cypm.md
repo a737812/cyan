@@ -1,69 +1,69 @@
 # cypm — Cyan 包管理器
 
-`cypm` 是配套的包管理与构建工具（`tools/cypm.py`，`make` 会把它复制到 `build/cypm`，
-`make install` 安装到 `/usr/local/bin`；需要 python3）。
+`cypm` 是配套的包管理与构建工具（`tools/cypm.py`，`make` 产出 `build/cypm`，`make install` 安装；需要 python3）。
 
 ## 概念
 
 - **清单**：项目根目录的 `cyan.json`
   ```json
-  { "name": "demo", "version": "0.1.0", "dependencies": { "mathx": "file:../mathx-1.0.0.cypkg" } }
+  { "name": "demo", "version": "0.1.0", "dependencies": { "mathx": "^1.0.0" } }
   ```
-- **包**：任何含 `cyan.json` + `src/` 的目录，经 `cypm pack` 打成
-  `dist/<name>-<version>.cypkg`（tar.gz，含 `cyan.json`、`src/`、可选的 `README.md`/`LICENSE`）。
-- **安装位置**：`./vendor/<name>/`（解包后的包目录）；编译器通过 `-I vendor/<name>/src` 找到包内头文件。
-- **包的入口文件**：`src/<name>.cy`（或在包内 `src/` 里放多个 `.cy`，用户按需 `#include <文件.cy>`）。
-- 标准库 `lib/std` 由 cypm 自动加到 `-I`，无需声明依赖。
+  依赖值是 **版本约束**（`^1.0.0`、`~1.2.0`、`>=1.0.0 <2.0.0`、`1.2.3`、`*`）或本地来源（`file:../x.cypkg`、`file:../pkg-dir`）。
+- **在线注册表**：一个 HTTP(S) JSON 索引（默认 `https://api.github.com/repos/a737812/cyan-packages/contents/index.json`，
+  可用 `CYPM_REGISTRY` 环境变量或 `cyan.json` 的 `registry` 字段覆盖）：
+  ```json
+  {"packages": {"mathx": {"versions": {
+      "1.1.0": {"url": ".../mathx-1.1.0.cypkg", "deps": {"strutil": "^1.0.0"}},
+      "2.0.0": {"url": ".../mathx-2.0.0.cypkg", "deps": {}}}}}}
+  ```
+- **包**：任何含 `cyan.json` + `src/` 的目录，经 `cypm pack` 打成 `dist/<name>-<version>.cypkg`（tar.gz）。
+- **解析**：`cypm add mathx@^1.0.0` / `cypm install` 会拉取注册表，做 **semver 回溯求解**
+  （满足所有直接与传递约束的最高版本；传递依赖从每个包自己的 `cyan.json` 读取；冲突时回溯换版本），
+  下载 `.cypkg` 解包到 `vendor/<name>/`，并把结果写入 `vendor/lock.json`。
+- **消费**：所有已安装包（含传递依赖）与 `lib/std` 都会作为 `-I` 传给编译器，包内 `#include <other.cy>` 可直接解析。
+- **发布索引**：`cypm index <dir>` 扫描目录里所有 `.cypkg`，生成 `index.json`（url 为相对路径；发布时改成可下载 URL）。
 
 ## 命令
 
 | 命令 | 作用 |
 |---|---|
-| `cypm init [name]` | 在当前目录创建 `cyan.json` 与 `src/main.cy` 模板 |
-| `cypm pack` | 把当前目录打包成 `dist/<name>-<version>.cypkg` |
-| `cypm add <file.cypkg \| 包目录>` | 解包到 `vendor/<name>/` 并写入 `cyan.json` 的 `dependencies`（`file:` 相对路径） |
-| `cypm remove <name>` | 删除依赖与 `vendor/<name>/` |
-| `cypm install` | 按 `cyan.json` 重新安装/校验所有依赖 |
-| `cypm list` | 列出依赖、已装版本、是否已安装、来源 |
+| `cypm init [name]` | 创建 `cyan.json` 与 `src/main.cy` 模板 |
+| `cypm pack` | 打包当前目录为 `dist/<name>-<version>.cypkg` |
+| `cypm add <name[@constraint]>` | 从注册表解析并安装（含传递依赖），写回 `cyan.json` |
+| `cypm add <file.cypkg \| dir>` | 从本地包安装并记录 `file:` 依赖 |
+| `cypm remove <name>` | 删除依赖并重新求解、清理不再需要的传递包 |
+| `cypm install` | 按 `cyan.json` 完整解析 + 安装（写 `vendor/lock.json`） |
+| `cypm list` | 列出直接依赖（版本/是否安装/约束）与它们声明的传递依赖 |
+| `cypm search [term]` | 搜索注册表索引 |
 | `cypm build [--out FILE]` | `cyanc src/main.cy -I lib/std -I vendor/*/src -o build/<name>.cyb` |
-| `cypm run [args...]` | 构建后用 `cyanvm` 运行（可加参数） |
+| `cypm run [args...]` | 构建后用 `cyanvm` 运行 |
+| `cypm index <dir>` | 生成注册表索引 `index.json` |
 
-环境变量：`CYAN_BIN`（cyanc/cyanvm 所在目录，默认查找 `./build` 与脚本所在目录）、
-`CYAN_STD`（标准库目录，默认仓库 `lib/std`）、`CYAN_RUNNER`（如在 CI 上跑 ARM64 时设
-`qemu-aarch64 -L /usr/aarch64-linux-gnu`）。
+环境变量：`CYAN_BIN`、`CYAN_STD`、`CYAN_RUNNER`（如 `qemu-aarch64 -L …`）、`CYPM_REGISTRY`。
 
-## 端到端示例
+## 端到端示例（使用在线注册表）
 
 ```bash
-# 1) 写一个库包
-mkdir -p mathx/src && cd mathx
-echo '{"name":"mathx","version":"1.0.0"}' > cyan.json
-cat > src/mathx.cy <<'CY'
-namespace mathx {
-    int triple(int x) { return x * 3; }
-}
-CY
-cypm pack                      # -> dist/mathx-1.0.0.cypkg
-
-# 2) 应用引用它
-mkdir -p ../demo/src && cd ../demo
+mkdir -p demo/src && cd demo
 cypm init demo
 cat > src/main.cy <<'CY'
-#include <std.cy>
 #include <mathx.cy>
 int main() {
-    print(mathx::triple(14));       // 42
-    print(std_math::factorial(5));  // 120
+    print(mathx::triple(7));        // 21
+    print(mathx::label(5));         // [15]  （mathx 1.1.0 依赖 strutil ^1.0.0，自动安装）
     return 0;
 }
 CY
-cypm add ../mathx/dist/mathx-1.0.0.cypkg
+cypm add "mathx@^1.0.0"      # 解析 → mathx 1.1.0 + strutil 1.2.0
 cypm list
 cypm run
 ```
 
-## 说明与当前限制
+`cyan-packages` 注册表仓库包含 `strutil`（1.0.0 / 1.2.0）、`mathx`（1.0.0 / 1.1.0 依赖 `strutil ^1.0.0` / 2.0.0），
+`cypm add "mathx@^1.0.0"` 选 1.1.0，`"mathx@^2.0.0"` 选 2.0.0，`"mathx@>=1.0.0 <2.0.0"` 选 1.1.0。
 
-- 依赖来源仅支持本地 `file:`（`.cypkg` 或包目录）；没有在线注册表/版本求解（后续可扩展）。
-- 所有依赖平铺安装，不处理传递依赖/版本冲突；`cypm install` 对 `file:` 依赖总是重新解包。
-- 包内代码通过 `#include <文件.cy>` 引入，命名冲突用 `namespace` 避免（见 `docs/language.md` §7.1）。
+## 说明
+
+- 依赖必须建在各自的 `cyan.json` 里并在源码中 `#include <被依赖包的文件.cy>`（与 C 头文件类似）。
+- 包内代码用 `namespace` 隔离名字（见 `docs/language.md` §7.1）。
+- 注册表索引的 `url` 指向 `.cypkg` 的直链（默认注册表使用 GitHub contents API 的 raw 形式，无需额外工具）。
