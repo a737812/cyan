@@ -1,5 +1,24 @@
 # Changelog
 
+## v1.8.0
+
+浮点 `double` 支持（"能写软件"档第二步）。不新增字节码指令，全部通过 CALLN 原生辅助实现，解释器 / JIT / AOT 自动一致。
+
+### 语言
+- 新类型 **`double`**（64 位 IEEE-754 双精度，仍占一个 64 位槽）。字面量：`1.5`、`0.25`、`1.0e3`、`2.5e-1`（含指数）；一元 `-` 支持。
+- 运算：`+ - * /`（两侧必须均为 `double`，与 `int` 混用为编译错误，需显式 `to_double`/`double_to_int`）；`%`、位运算、逻辑 `&& || !`、`if/while/for` 条件、`?:` 条件均拒绝 `double`。
+- 比较：`< <= > >= == !=` 返回 `int`；除法按 IEEE 语义（除零得 inf/NaN，不 trap）。
+- 复合赋值：`+= -= *= /=`；`print(x)` 多态支持浮点（`%.15g`）。
+- 内建：`print_double`、`to_double`、`double_to_int`（向零截断）。
+- 可作为结构体字段、函数参数/返回值、全局变量（常量初始化，可带 `-`）、指针目标类型（`double *p`）。
+- 新增 `&x.f`：取结构体字段地址（`x` 的句柄 + 字段偏移）。
+- 限制：暂不支持 `double` 数组。
+
+### 字节码 / 后端（CYB v4）
+- 不新增指令；原生辅助表由 50 扩到 64 项：`fadd(50) fsub(51) fmul(52) fdiv(53) fneg(54) flt(55) fle(56) fgt(57) fge(58) feq(59) fne(60) print_double(61) to_double(62) double_to_int(63)`，`NAT_COUNT=64`。
+- `CYB_VERSION` 升至 4（原生表扩容；旧 v3 文件被拒绝）。
+- 测试：新增 `tests/cases/double.cy`（三后端逐字节比对）与 4 个错误用例（混用 int/double、double 数组、浮点条件、`%` 浮点）。
+
 ## v1.7.0
 
 结构体与指针（"能写软件"档第一步）：字节码 CYB v3 新增 7 条指令，三后端同步实现。

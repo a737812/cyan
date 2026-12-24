@@ -58,7 +58,21 @@ enum {
     NAT_CWD = 47,         /* cwd()                    -> string */
     NAT_REMOVE_DIR = 48,  /* remove_dir(path)         -> int (1 ok / 0 fail) */
     NAT_FILE_APPEND = 49, /* file_append(path, data)  -> int (1 ok / 0 fail) */
-    NAT_COUNT = 50
+    NAT_FADD = 50,        /* double add (bit patterns)   -> double bits */
+    NAT_FSUB = 51,
+    NAT_FMUL = 52,
+    NAT_FDIV = 53,
+    NAT_FNEG = 54,
+    NAT_FLT = 55,         /* double <  -> int 0/1 */
+    NAT_FLE = 56,
+    NAT_FGT = 57,
+    NAT_FGE = 58,
+    NAT_FEQ = 59,
+    NAT_FNE = 60,
+    NAT_PRINT_DOUBLE = 61,/* print_double(d) -> int 0 */
+    NAT_TO_DOUBLE = 62,   /* to_double(int) -> double bits */
+    NAT_DOUBLE_TO_INT = 63,/* double_to_int(d) -> int (trunc) */
+    NAT_COUNT = 64
 };
 
 /* Arity of each native, indexed by NAT_*. */

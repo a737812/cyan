@@ -78,6 +78,20 @@ const unsigned char cyanrt_argc[NAT_COUNT] = {
     /* 47 CWD          */ 0,
     /* 48 REMOVE_DIR   */ 1,
     /* 49 FILE_APPEND  */ 2,
+    /* 50 FADD         */ 2,
+    /* 51 FSUB         */ 2,
+    /* 52 FMUL         */ 2,
+    /* 53 FDIV         */ 2,
+    /* 54 FNEG         */ 1,
+    /* 55 FLT          */ 2,
+    /* 56 FLE          */ 2,
+    /* 57 FGT          */ 2,
+    /* 58 FGE          */ 2,
+    /* 59 FEQ          */ 2,
+    /* 60 FNE          */ 2,
+    /* 61 PRINT_DOUBLE */ 1,
+    /* 62 TO_DOUBLE    */ 1,
+    /* 63 DOUBLE_TO_INT*/ 1,
 };
 
 void cyanrt_init(int argc, char **argv) {
@@ -649,6 +663,9 @@ static int64_t rt_cwd(void) {
     return str_from_buf(buf, strlen(buf));
 }
 
+static double rt_dbits_to_d(int64_t b) { double d; memcpy(&d, &b, sizeof(d)); return d; }
+static int64_t rt_d_to_bits(double d) { int64_t b; memcpy(&b, &d, sizeof(b)); return b; }
+
 int64_t cyanrt_native(int idx, const int64_t *a, int argc) {
     (void)argc;
     switch (idx) {
@@ -731,6 +748,25 @@ int64_t cyanrt_native(int idx, const int64_t *a, int argc) {
         return rt_cwd();
     case NAT_REMOVE_DIR:
         return rmdir(sdata(a[0])) == 0 ? 1 : 0;
+    case NAT_FADD: return rt_d_to_bits(rt_dbits_to_d(a[0]) + rt_dbits_to_d(a[1]));
+    case NAT_FSUB: return rt_d_to_bits(rt_dbits_to_d(a[0]) - rt_dbits_to_d(a[1]));
+    case NAT_FMUL: return rt_d_to_bits(rt_dbits_to_d(a[0]) * rt_dbits_to_d(a[1]));
+    case NAT_FDIV: return rt_d_to_bits(rt_dbits_to_d(a[0]) / rt_dbits_to_d(a[1]));
+    case NAT_FNEG: return rt_d_to_bits(-rt_dbits_to_d(a[0]));
+    case NAT_FLT: return rt_dbits_to_d(a[0]) < rt_dbits_to_d(a[1]);
+    case NAT_FLE: return rt_dbits_to_d(a[0]) <= rt_dbits_to_d(a[1]);
+    case NAT_FGT: return rt_dbits_to_d(a[0]) > rt_dbits_to_d(a[1]);
+    case NAT_FGE: return rt_dbits_to_d(a[0]) >= rt_dbits_to_d(a[1]);
+    case NAT_FEQ: return rt_dbits_to_d(a[0]) == rt_dbits_to_d(a[1]);
+    case NAT_FNE: return rt_dbits_to_d(a[0]) != rt_dbits_to_d(a[1]);
+    case NAT_PRINT_DOUBLE: {
+        char dbuf[64];
+        snprintf(dbuf, sizeof(dbuf), "%.15g", rt_dbits_to_d(a[0]));
+        printf("%s\n", dbuf);
+        return 0;
+    }
+    case NAT_TO_DOUBLE: return rt_d_to_bits((double)a[0]);
+    case NAT_DOUBLE_TO_INT: return (int64_t)rt_dbits_to_d(a[0]);
     case NAT_FILE_APPEND: {
         const char *path = sdata(a[0]);
         FILE *f = fopen(path, "ab");

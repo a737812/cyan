@@ -10,12 +10,12 @@
 
 /* ---------------- tokens ---------------- */
 enum { TK_EOF, TK_IDENT, TK_NUM, TK_STR, TK_PUNCT, TK_KW };
-typedef struct { int kind; char text[256]; long long val; int line; } Tok;
+typedef struct { int kind; char text[256]; long long val; int line; int is_float; } Tok;
 static Tok *toks; static int ntok, tpos;
 
 static const char *keywords[] = { "int", "string", "void", "if", "else", "while", "for",
     "return", "break", "continue", "do", "switch", "case", "default",
-    "bool", "const", "strings", "true", "false", "struct", NULL };
+    "bool", "const", "strings", "true", "false", "struct", "double", NULL };
 
 static const char *g_srcname = "<input>";
 typedef struct { const char *file; int lineno; } LineMap;
@@ -43,7 +43,7 @@ static void add_tok(int kind, const char *s, int len, long long val, int line) {
     t->kind = kind;
     if (len > 255) len = 255;
     memcpy(t->text, s, (size_t)len); t->text[len] = 0;
-    t->val = val; t->line = line;
+    t->val = val; t->line = line; t->is_float = 0;
 }
 
 /* ---------------- preprocessor ---------------- */
@@ -392,6 +392,27 @@ static void tokenize(const char *src) {
                         die(line, "integer literal out of range (max 9223372036854775807)");
                     v = v * 10 + d; i++;
                 }
+                if (src[i] == '.' && isdigit((unsigned char)src[i + 1])) {
+                    i++;
+                    while (isdigit((unsigned char)src[i])) i++;
+                    if (src[i] == 'e' || src[i] == 'E') {
+                        int j = i + 1;
+                        if (src[j] == '+' || src[j] == '-') j++;
+                        if (!isdigit((unsigned char)src[j])) die(line, "malformed floating-point exponent");
+                        i = j;
+                        while (isdigit((unsigned char)src[i])) i++;
+                    }
+                    char fb[128];
+                    int fl = i - s;
+                    if (fl >= (int)sizeof(fb)) die(line, "floating-point literal too long");
+                    memcpy(fb, src + s, (size_t)fl); fb[fl] = 0;
+                    double dv = strtod(fb, NULL);
+                    int64_t bits;
+                    memcpy(&bits, &dv, 8);
+                    add_tok(TK_NUM, src + s, fl, (long long)bits, line);
+                    toks[ntok - 1].is_float = 1;
+                    continue;
+                }
             }
             add_tok(TK_NUM, src + s, i - s, (long long)v, line);
             continue;
@@ -498,7 +519,7 @@ static void expect(const char *s) {
 }
 
 /* ---------------- types & symbols ---------------- */
-enum { TY_INT = 1, TY_STR = 2, TY_VOID = 3, TY_SARR = 4 }; /* TY_SARR = array of strings */
+enum { TY_INT = 1, TY_STR = 2, TY_VOID = 3, TY_SARR = 4, TY_FLOAT = 5 }; /* TY_SARR = array of strings */
 #define TY_STRUCT_BASE 100    /* struct types: TY_STRUCT_BASE + struct index */
 #define TY_PTR_BASE 1000      /* pointer types: TY_PTR_BASE + pointee type */
 #define MAX_STRUCTS 32
@@ -661,6 +682,9 @@ static const Builtin builtins[] = {
     { "remove_file",NAT_REMOVE_FILE,1, TY_INT,  {TY_STR} },
     { "remove_dir", NAT_REMOVE_DIR, 1, TY_INT,  {TY_STR} },
     { "file_append",NAT_FILE_APPEND,2, TY_INT,  {TY_STR, TY_STR} },
+    { "print_double",NAT_PRINT_DOUBLE,1,TY_INT,{TY_FLOAT} },
+    { "to_double",  NAT_TO_DOUBLE,  1, TY_FLOAT,{TY_INT} },
+    { "double_to_int",NAT_DOUBLE_TO_INT,1,TY_INT,{TY_FLOAT} },
     { "cwd",        NAT_CWD,        0, TY_STR,  {0} },
     { NULL, 0, 0, 0, {0} }
 };
@@ -701,6 +725,7 @@ static const char *tyname(int ty) {
     static char bufs[8][128];
     static int bi = 0;
     if (ty == TY_INT) return "int";
+    if (ty == TY_FLOAT) return "double";
     if (ty == TY_STR) return "string";
     if (ty == TY_VOID) return "void";
     if (ty == TY_SARR) return "strings";
@@ -773,7 +798,11 @@ static int parse_primary(int *t) {
         emit1(OP_PUSH); emit32(0); next(); *t = TY_INT; return 0;
     }
     if (tk->kind == TK_NUM) {
-        emit_push_i64(tk->val); next(); *t = TY_INT; return 0;
+        emit_push_i64(tk->val);
+        int isf = tk->is_float;
+        next();
+        *t = isf ? TY_FLOAT : TY_INT;
+        return 0;
     }
     if (tk->kind == TK_STR) {
         uint32_t ci = const_idx(tk->text);
@@ -789,12 +818,13 @@ static int parse_primary(int *t) {
         next();
         if (parse_primary(t) < 0) return -1;
         if (*t == TY_STR) die(tk->line, "cannot negate string");
+        if (*t == TY_FLOAT) { emit1(OP_CALLN); emit32(NAT_FNEG); return 0; }
         emit1(OP_NEG); *t = TY_INT; return 0;
     }
     if (is_p("!")) {
         next();
         if (parse_expr(t) < 0) return -1;
-        if (*t == TY_STR) die(tk->line, "cannot apply ! to string");
+        if (*t == TY_STR || *t == TY_FLOAT) die(tk->line, "cannot apply ! to %s", tyname(*t));
         emit1(OP_LNOT); *t = TY_INT; return 0;
     }
     if (is_p("&")) {
@@ -803,6 +833,22 @@ static int parse_primary(int *t) {
         char anm[64]; int aln = cur()->line;
         snprintf(anm, sizeof(anm), "%.63s", cur()->text);
         next();
+        if (is_p(".")) {
+            int vt = var_type_of(anm);
+            if (!is_struct_ty(vt)) die(aln, "'%s' is not a struct (%s)", anm, tyname(vt));
+            next();
+            if (cur()->kind != TK_IDENT) die(cur()->line, "expected field name after '.'");
+            StructDef *sd = &g_structs[struct_of(vt)];
+            int fi = find_field(sd, cur()->text);
+            if (fi < 0) die(cur()->line, "struct '%s' has no field '%s'", sd->name, cur()->text);
+            next();
+            int tmp;
+            var_load(anm, aln, &tmp);
+            emit_push_i64((int64_t)fi * 8);
+            emit1(OP_ADD);
+            *t = ptr_to(sd->ftype[fi]);
+            return 0;
+        }
         int li = find_local(anm);
         if (li >= 0) {
             if (locals[li].type == TY_SARR) die(aln, "cannot take address of '%s'", anm);
@@ -838,7 +884,7 @@ static int parse_primary(int *t) {
                 int at;
                 if (parse_expr(&at) < 0) return -1;
                 expect(")");
-                emit1(OP_CALLN); emit32(at == TY_STR ? NAT_PRINT_STR : NAT_PRINT_INT);
+                emit1(OP_CALLN); emit32(at == TY_STR ? NAT_PRINT_STR : at == TY_FLOAT ? NAT_PRINT_DOUBLE : NAT_PRINT_INT);
                 *t = TY_INT; return 0;
             }
             if (strcmp(name, "arr_len") == 0) {
@@ -881,6 +927,7 @@ static int parse_primary(int *t) {
                         if (at != TY_SARR && at != TY_INT) die(line, "arg %d of %s must be an array", i + 1, b->name);
                     } else if (b->at[i] == TY_STR && at != TY_STR) die(line, "arg %d of %s must be string (got %s)", i + 1, b->name, tyname(at));
                     else if (b->at[i] == TY_INT && at != TY_INT) die(line, "arg %d of %s must be int (got %s)", i + 1, b->name, tyname(at));
+                    else if (b->at[i] == TY_FLOAT && at != TY_FLOAT) die(line, "arg %d of %s must be double (got %s)", i + 1, b->name, tyname(at));
                 }
                 expect(")");
                 emit1(OP_CALLN); emit32((uint32_t)b->native);
@@ -978,6 +1025,12 @@ static int parse_mul(int *t) {
         int rt;
         if (parse_primary(&rt) < 0) return -1;
         if (*t == TY_STR || rt == TY_STR) die(cur()->line, "arithmetic on string");
+        if (*t == TY_FLOAT || rt == TY_FLOAT) {
+            if (*t != TY_FLOAT || rt != TY_FLOAT) die(cur()->line, "cannot mix double and int in arithmetic");
+            if (op == '%') die(cur()->line, "operator '%%' is not defined for double");
+            emit1(OP_CALLN); emit32(op == '*' ? NAT_FMUL : op == '/' ? NAT_FDIV : 0); *t = TY_FLOAT;
+            continue;
+        }
         emit1(op == '*' ? OP_MUL : op == '/' ? OP_DIV : OP_MOD); *t = TY_INT;
     }
     return 0;
@@ -988,6 +1041,10 @@ static int parse_add(int *t) {
         char op = cur()->text[0]; next();
         int rt;
         if (parse_mul(&rt) < 0) return -1;
+        if (*t == TY_FLOAT || rt == TY_FLOAT) {
+            if (*t != TY_FLOAT || rt != TY_FLOAT) die(cur()->line, "cannot mix double with non-double in %c", op);
+            emit1(OP_CALLN); emit32(op == '+' ? NAT_FADD : NAT_FSUB); *t = TY_FLOAT; continue;
+        }
         if (op == '+') {
             if (*t == TY_STR || rt == TY_STR) {
                 if (*t != TY_STR || rt != TY_STR) die(cur()->line, "cannot add int and string");
@@ -1009,7 +1066,7 @@ static int parse_shift(int *t) {
         int shl = cur()->text[0] == '<'; next();
         int rt;
         if (parse_add(&rt) < 0) return -1;
-        if (*t == TY_STR || rt == TY_STR) die(cur()->line, "bitwise ops need int");
+        if (*t == TY_STR || rt == TY_STR || *t == TY_FLOAT || rt == TY_FLOAT) die(cur()->line, "bitwise ops need int");
         emit1(shl ? OP_SHL : OP_SHR); *t = TY_INT;
     }
     return 0;
@@ -1020,6 +1077,13 @@ static int parse_rel(int *t) {
         char op0 = cur()->text[0], op1 = cur()->text[1]; next();
         int rt;
         if (parse_shift(&rt) < 0) return -1;
+        if (*t == TY_FLOAT || rt == TY_FLOAT) {
+            if (*t != TY_FLOAT || rt != TY_FLOAT) die(cur()->line, "cannot compare double and int");
+            int nid = op0 == '<' ? (op1 == '=' ? NAT_FLE : NAT_FLT) : (op1 == '=' ? NAT_FGE : NAT_FGT);
+            emit1(OP_CALLN); emit32((uint32_t)nid);
+            *t = TY_INT;
+            continue;
+        }
         if (*t == TY_STR || rt == TY_STR) {
             if (*t != TY_STR || rt != TY_STR) die(cur()->line, "cannot compare int and string");
             /* str_cmp(a,b) yields -1/0/1; compare with 0 */
@@ -1040,7 +1104,10 @@ static int parse_eq(int *t) {
         int ne = cur()->text[0] == '!'; next();
         int rt;
         if (parse_rel(&rt) < 0) return -1;
-        if (*t == TY_STR || rt == TY_STR) {
+        if (*t == TY_FLOAT || rt == TY_FLOAT) {
+            if (*t != TY_FLOAT || rt != TY_FLOAT) die(cur()->line, "cannot compare double and int");
+            emit1(OP_CALLN); emit32(ne ? NAT_FNE : NAT_FEQ);
+        } else if (*t == TY_STR || rt == TY_STR) {
             if (*t != TY_STR || rt != TY_STR) die(cur()->line, "cannot compare int and string");
             emit1(OP_CALLN); emit32(NAT_STR_EQ);
             if (ne) emit1(OP_LNOT);
@@ -1057,7 +1124,7 @@ static int parse_band(int *t) {
         next();
         int rt;
         if (parse_eq(&rt) < 0) return -1;
-        if (*t == TY_STR || rt == TY_STR) die(cur()->line, "bitwise ops need int");
+        if (*t == TY_STR || rt == TY_STR || *t == TY_FLOAT || rt == TY_FLOAT) die(cur()->line, "bitwise ops need int");
         emit1(OP_BAND); *t = TY_INT;
     }
     return 0;
@@ -1068,7 +1135,7 @@ static int parse_bxor(int *t) {
         next();
         int rt;
         if (parse_band(&rt) < 0) return -1;
-        if (*t == TY_STR || rt == TY_STR) die(cur()->line, "bitwise ops need int");
+        if (*t == TY_STR || rt == TY_STR || *t == TY_FLOAT || rt == TY_FLOAT) die(cur()->line, "bitwise ops need int");
         emit1(OP_BXOR); *t = TY_INT;
     }
     return 0;
@@ -1079,7 +1146,7 @@ static int parse_bor(int *t) {
         next();
         int rt;
         if (parse_bxor(&rt) < 0) return -1;
-        if (*t == TY_STR || rt == TY_STR) die(cur()->line, "bitwise ops need int");
+        if (*t == TY_STR || rt == TY_STR || *t == TY_FLOAT || rt == TY_FLOAT) die(cur()->line, "bitwise ops need int");
         emit1(OP_BOR); *t = TY_INT;
     }
     return 0;
@@ -1088,11 +1155,11 @@ static int parse_and(int *t) {
     if (parse_bor(t) < 0) return -1;
     while (is_p("&&")) {
         next();
-        if (*t == TY_STR) die(cur()->line, "&& needs int");
+        if (*t == TY_STR || *t == TY_FLOAT) die(cur()->line, "&& needs int");
         uint32_t jfalse = emit_jmp(OP_JZ);
         int rt;
         if (parse_bor(&rt) < 0) return -1;
-        if (rt == TY_STR) die(cur()->line, "&& needs int");
+        if (rt == TY_STR || rt == TY_FLOAT) die(cur()->line, "&& needs int");
         uint32_t jfalse2 = emit_jmp(OP_JZ);
         emit1(OP_PUSH); emit32(1);
         uint32_t jend = emit_jmp(OP_JMP);
@@ -1108,11 +1175,11 @@ static int parse_or(int *t) {
     if (parse_and(t) < 0) return -1;
     while (is_p("||")) {
         next();
-        if (*t == TY_STR) die(cur()->line, "|| needs int");
+        if (*t == TY_STR || *t == TY_FLOAT) die(cur()->line, "|| needs int");
         uint32_t jtrue = emit_jmp(OP_JNZ);
         int rt;
         if (parse_and(&rt) < 0) return -1;
-        if (rt == TY_STR) die(cur()->line, "|| needs int");
+        if (rt == TY_STR || rt == TY_FLOAT) die(cur()->line, "|| needs int");
         uint32_t jtrue2 = emit_jmp(OP_JNZ);
         emit1(OP_PUSH); emit32(0);
         uint32_t jend = emit_jmp(OP_JMP);
@@ -1130,7 +1197,7 @@ static int parse_cond_inner(int *t) {
     while (is_p("?")) {
         int line = cur()->line;
         next();
-        if (*t == TY_STR || *t == TY_SARR) die(line, "condition of '?:' must be int");
+        if (*t == TY_STR || *t == TY_SARR || *t == TY_FLOAT) die(line, "condition of '?:' must be int");
         uint32_t jf = emit_jmp(OP_JZ);
         int ta;
         if (parse_cond(&ta) < 0) return -1;
@@ -1166,6 +1233,7 @@ static int parse_type(void) {
     if (is_kw("const")) { g_type_const = 1; next(); }
     int t = 0;
     if (is_kw("int") || is_kw("bool")) { next(); t = TY_INT; }
+    else if (is_kw("double")) { next(); t = TY_FLOAT; }
     else if (is_kw("string")) { next(); t = TY_STR; }
     else if (is_kw("strings")) { next(); t = TY_SARR; }
     else if (is_kw("void")) { next(); t = TY_VOID; }
@@ -1240,6 +1308,7 @@ static void parse_decl(void) {
             break;
         }
         if (is_p("[")) {
+            if (ty == TY_FLOAT) die(line, "double arrays are not supported");
             if (ty == TY_SARR) die(line, "strings variable '%s' cannot be sized with []", name);
             next();
             if (cur()->kind != TK_NUM) die(cur()->line, "array size must be a constant");
@@ -1274,6 +1343,13 @@ static int is_compound_op(const char *s) {
 static void emit_compound(const char *op, int lt, int rt, int line) {
     if (strcmp(op, "+=") == 0 && lt == TY_STR && rt == TY_STR) {
         emit1(OP_CALLN); emit32((uint32_t)NAT_STR_APPEND); return;
+    }
+    if (lt == TY_FLOAT || rt == TY_FLOAT) {
+        if (lt != TY_FLOAT || rt != TY_FLOAT) die(line, "operator '%s' cannot mix double and %s", op, tyname(rt));
+        int nid = strcmp(op, "+=") == 0 ? NAT_FADD : strcmp(op, "-=") == 0 ? NAT_FSUB :
+                  strcmp(op, "*=") == 0 ? NAT_FMUL : strcmp(op, "/=") == 0 ? NAT_FDIV : 0;
+        if (!nid) die(line, "operator '%s' is not defined for double", op);
+        emit1(OP_CALLN); emit32((uint32_t)nid); return;
     }
     if (!((lt == TY_INT && rt == TY_INT) || (lt == TY_STR && rt == TY_STR && strcmp(op, "+=") == 0)))
         die(line, "operator '%s' cannot be applied to %s and %s", op, tyname(lt), tyname(rt));
@@ -1589,12 +1665,12 @@ static void parse_stmt(void) {
     int line = cur()->line;
     mark_line(line);
     if (is_p("{")) { parse_block(); return; }
-    if (is_kw("int") || is_kw("string") || is_kw("bool") || is_kw("strings") || is_kw("const") || stmt_starts_struct_decl()) { parse_decl(); return; }
+    if (is_kw("int") || is_kw("string") || is_kw("bool") || is_kw("strings") || is_kw("const") || is_kw("double") || stmt_starts_struct_decl()) { parse_decl(); return; }
     if (is_kw("if")) {
         next(); expect("(");
         int t;
         if (parse_expr(&t) < 0) return;
-        if (t == TY_STR) die(line, "if condition must be int");
+        if (t == TY_STR || t == TY_FLOAT) die(line, "if condition must be int");
         expect(")");
         uint32_t jelse = emit_jmp(OP_JZ);
         parse_stmt();
@@ -1614,7 +1690,7 @@ static void parse_stmt(void) {
         uint32_t top = here();
         int t;
         if (parse_expr(&t) < 0) return;
-        if (t == TY_STR) die(line, "while condition must be int");
+        if (t == TY_STR || t == TY_FLOAT) die(line, "while condition must be int");
         expect(")");
         uint32_t jend = emit_jmp(OP_JZ);
         if (nloop >= 32) die(line, "nested loops too deep");
@@ -1633,14 +1709,14 @@ static void parse_stmt(void) {
         int saved_fn = nlocals;
         g_scope_cur++;
         next(); expect("(");
-        if (is_kw("int") || is_kw("string") || is_kw("bool") || is_kw("strings") || is_kw("const")) parse_decl();
+        if (is_kw("int") || is_kw("string") || is_kw("bool") || is_kw("strings") || is_kw("const") || is_kw("double")) parse_decl();
         else if (!is_p(";")) { if (!try_parse_assign()) { int t; parse_expr(&t); emit1(OP_POP); } expect(";"); }
         else expect(";");
         uint32_t top = here();
         if (!is_p(";")) {
             int t;
             if (parse_expr(&t) < 0) return;
-            if (t == TY_STR) die(line, "for condition must be int");
+            if (t == TY_STR || t == TY_FLOAT) die(line, "for condition must be int");
         } else {
             emit1(OP_PUSH); emit32(1);
         }
@@ -1978,7 +2054,15 @@ static void parse_global(int ty) {
         memset(&gi, 0, sizeof(gi));
         gi.gidx = gidx;
         gi.type = ty;
-        if (ty == TY_INT) {
+        if (ty == TY_FLOAT) {
+            int neg = 0;
+            if (is_p("-")) { neg = 1; next(); }
+            if (cur()->kind != TK_NUM || !cur()->is_float)
+                die(line, "global double initializer must be a floating-point literal");
+            gi.ival = cur()->val;
+            if (neg) { double dv; memcpy(&dv, &gi.ival, 8); dv = -dv; memcpy(&gi.ival, &dv, 8); }
+            next();
+        } else if (ty == TY_INT) {
             int neg = 0;
             if (is_p("-")) { neg = 1; next(); }
             if (cur()->kind == TK_KW && (strcmp(cur()->text, "true") == 0 || strcmp(cur()->text, "false") == 0)) {
@@ -2018,7 +2102,7 @@ static void build_init_function(void) {
         } else if (g->alen > 0) {
             emit1(OP_PUSH); emit32((uint32_t)g->alen);
             emit1(OP_NEWARR);
-        } else if (g->type == TY_INT || is_ptr_ty(g->type)) {
+        } else if (g->type == TY_INT || g->type == TY_FLOAT || is_ptr_ty(g->type)) {
             emit_push_i64(g->ival);
         } else {
             emit1(OP_PUSHS); emit32(const_idx(g->sval));

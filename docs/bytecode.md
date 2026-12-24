@@ -1,4 +1,4 @@
-# Cyan 字节码规范（CYB v3）
+# Cyan 字节码规范（CYB v4）
 
 Cyan 程序以 `.cyb` 文件分发，由 `cyanvm`（解释器 / JIT）执行，或由 `cyanaot` 翻译为原生可执行文件。
 本文档描述文件格式、指令集与运行时 ABI —— 它们共同构成 `1.0` 版的稳定接口。
@@ -171,8 +171,19 @@ Cyan 程序以 `.cyb` 文件分发，由 `cyanvm`（解释器 / JIT）执行，�
 | 47 | `cwd` | 0 | string（当前工作目录） |
 | 48 | `remove_dir` | 1 | int（删除空目录，成功 1） |
 | 49 | `file_append` | 2 | int（文件末尾追加，成功 1） |
+| 50 | `fadd` | 2 | double（IEEE-754 double 加法，参数/结果为位模式） |
+| 51 | `fsub` | 2 | double |
+| 52 | `fmul` | 2 | double |
+| 53 | `fdiv` | 2 | double（按 IEEE 语义，除零得 inf/NaN，不 trap） |
+| 54 | `fneg` | 1 | double |
+| 55 | `flt` / 56 | `fle` / 57 `fgt` / 58 `fge` | 2 | int（0/1） |
+| 59 | `feq` | 2 | int（0/1） |
+| 60 | `fne` | 2 | int（0/1） |
+| 61 | `print_double` | 1 | int（`%.15g` 打印并换行） |
+| 62 | `to_double` | 1 | double（int → double） |
+| 63 | `double_to_int` | 1 | int（向零截断） |
 
-参数个数由 `cyanrt_argc[50]` 给出，解释器、JIT 与 AOT 读取同一张表。
+参数个数由 `cyanrt_argc[64]`（`NAT_COUNT`）给出，解释器、JIT 与 AOT 读取同一张表。
 调用约定：参数在栈上按从左到右排列（最左参数在栈较低处），返回值由运行时压栈。
 
 ## 5. 函数调用约定
@@ -192,7 +203,7 @@ Cyan 程序以 `.cyb` 文件分发，由 `cyanvm`（解释器 / JIT）执行，�
 
 ## 6. 版本与兼容性
 
-- 魔数 `CYAN` + 版本 3 的文件由 1.7 及之后所有工具互认（v2 增加行号表，v3 增加结构体/指针指令）；
+- 魔数 `CYAN` + 版本 4 的文件由 1.8 及之后所有工具互认（v2 增加行号表，v3 增加结构体/指针指令，v4 不新增指令但扩展原生辅助表至 64 项）；
   旧版本文件会被以 `unsupported version N` 拒绝。
 - 新增指令或改变原生函数编号需要提升版本号。
 - 前身 AetherRT 的 `AEBC` 字节码与本规范不兼容（加载器会明确拒绝）。
