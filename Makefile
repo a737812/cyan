@@ -16,15 +16,19 @@ CYANVM   = $(BIN)/cyanvm
 CYANAOT  = $(BIN)/cyanaot
 CYANAS   = $(BIN)/cyanas
 CVM      = $(BIN)/cvm
+CYPM     = $(BIN)/cypm
 
 VM_SRCS  = src/cyanvm.c src/bytecode.c src/cyanrt.c src/cyanjit_x64.c src/cyanjit_arm64.c
 
 .PHONY: all clean test install
 
-all: $(CYANC) $(CYANVM) $(CYANAOT) $(CYANAS) $(CVM)
+all: $(CYANC) $(CYANVM) $(CYANAOT) $(CYANAS) $(CVM) $(CYPM)
 
 $(CVM): $(CYANVM)
 	ln -sf cyanvm $@
+
+$(CYPM): tools/cypm.py | $(BUILD)
+	cp tools/cypm.py $@ && chmod +x $@
 
 $(BUILD):
 	mkdir -p $(BUILD)
@@ -49,7 +53,8 @@ test: all
 
 install: all
 	install -d $(DESTDIR)/usr/bin
-	install -m 755 $(CYANC) $(CYANVM) $(CYANAOT) $(CYANAS) $(DESTDIR)/usr/bin/
+	install -m 755 $(CYANC) $(CYANVM) $(CYANAOT) $(CYANAS) $(CYPM) $(DESTDIR)/usr/bin/
+	install -d $(DESTDIR)/usr/share/cyan/std && install -m 644 lib/std/*.cy $(DESTDIR)/usr/share/cyan/std/
 	ln -sf cyanvm $(DESTDIR)/usr/bin/cvm
 
 clean:

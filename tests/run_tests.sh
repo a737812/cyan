@@ -55,7 +55,7 @@ for src in "$ROOT"/tests/cases/*.cy; do
     STDIN_FILE=""
     [ -f "$ROOT/tests/cases/$name.in" ] && STDIN_FILE="$ROOT/tests/cases/$name.in"
 
-    if ! $RUN "$BIN/cyanc" "$src" -o "$cyb" 2>"$TMP/cerr"; then
+    if ! $RUN "$BIN/cyanc" "$src" -I "$ROOT/lib/std" -o "$cyb" 2>"$TMP/cerr"; then
         bad "$name: compile failed: $(cat "$TMP/cerr")"
         continue
     fi
@@ -109,7 +109,7 @@ for src in "$ROOT"/tests/traps/*.cy; do
     name="$(basename "$src" .cy)"
     pat="$(cat "$ROOT/tests/traps/$name.err")"
     cyb="$TMP/trap_$name.cyb"
-    if ! $RUN "$BIN/cyanc" "$src" -o "$cyb" 2>"$TMP/cerr"; then
+    if ! $RUN "$BIN/cyanc" "$src" -I "$ROOT/lib/std" -o "$cyb" 2>"$TMP/cerr"; then
         bad "traps/$name: compile failed: $(cat "$TMP/cerr")"
         continue
     fi
@@ -169,6 +169,28 @@ if [ -f "$TMP/hello.cyb" ]; then
     else
         ok; echo "  ok   foreign magic rejected"
     fi
+fi
+
+echo "== package manager (cypm) =="
+if command -v python3 >/dev/null 2>&1 && [ -f "$ROOT/tools/cypm.py" ]; then
+    P="$TMP/cypmtest"
+    BINDIR="$(cd "$BIN" 2>/dev/null && pwd || echo "$BIN")"
+    mkdir -p "$P/libm/src" "$P/app/src"
+    printf '{"name":"mathx","version":"1.0.0"}\n' > "$P/libm/cyan.json"
+    printf 'namespace mathx {\n    int triple(int x) { return x * 3; }\n}\n' > "$P/libm/src/mathx.cy"
+    cypm_ok=1
+    (cd "$P/libm" && CYAN_BIN="$BINDIR" python3 "$ROOT/tools/cypm.py" pack >/dev/null 2>"$P/err") || cypm_ok=0
+    (cd "$P/app" && CYAN_BIN="$BINDIR" python3 "$ROOT/tools/cypm.py" init demo >/dev/null 2>>"$P/err") || cypm_ok=0
+    printf '#include <std.cy>\n#include <mathx.cy>\nint main() {\n    print(mathx::triple(14));\n    print(std_math::factorial(5));\n    return 0;\n}\n' > "$P/app/src/main.cy"
+    (cd "$P/app" && CYAN_BIN="$BINDIR" CYAN_RUNNER="${CYAN_RUNNER:-}" python3 "$ROOT/tools/cypm.py" add ../libm/dist/mathx-1.0.0.cypkg >/dev/null 2>>"$P/err") || cypm_ok=0
+    out="$(cd "$P/app" && CYAN_BIN="$BINDIR" CYAN_RUNNER="${CYAN_RUNNER:-}" python3 "$ROOT/tools/cypm.py" run 2>>"$P/err")" || cypm_ok=0
+    if [ "$cypm_ok" = 1 ] && [ "$out" = "$(printf '42\n120')" ]; then
+        ok; echo "  ok   cypm (pack/add/build/run)"
+    else
+        bad "cypm: output '$out' err: $(cat "$P/err" 2>/dev/null)"
+    fi
+else
+    echo "  skip cypm (python3 not found)"
 fi
 
 echo

@@ -1,0 +1,44 @@
+#include <std.cy>
+int main() {
+    print(std_str::starts_with("hello world", "hel"));
+    print(std_str::ends_with("hello", "lo"));
+    print(std_str::repeat("ab", 3));
+    print(std_str::reverse("abc"));
+    print(std_str::pad_left("7", 3, "0"));
+    print(std_str::pad_right("7", 3, "."));
+    strings w = std_str::words("  the quick  brown fox ");
+    print(arr_len(w));
+    print(std_str::join(w, "-"));
+    print(std_str::contains("abc", "bc"));
+    print(std_str::strip_prefix("foobar", "foo"));
+    print(std_str::strip_suffix("foobar", "bar"));
+    print(std_math::clamp(15, 0, 10));
+    print(std_math::min3(4, 2, 9));
+    print(std_math::sign(-5));
+    print(gcd(12, 18));
+    print(std_math::lcm(4, 6));
+    print(std_math::is_prime(17));
+    print(std_math::is_prime(18));
+    print(std_math::factorial(5));
+    print(std_math::sum_range(1, 10));
+    list xs = std_list::range(1, 6, 1);
+    print(list_len(xs));
+    print(std_list::sum(xs));
+    print(std_list::max_val(xs));
+    print(std_list::min_val(xs));
+    print(std_list::index_of(xs, 4));
+    print(std_list::join_ints(xs, ","));
+    list ys = std_list::concat(xs, std_list::filled(2, 9));
+    print(std_list::sum(ys));
+    print(std_list::sum(std_list::slice(ys, 1, 3)));
+    print(std_os::basename("/a/b/c.txt"));
+    print(std_os::dirname("/a/b/c.txt"));
+    print(std_os::ext("/a/b/c.txt"));
+    print(std_os::join_path("/a/", "b"));
+    print(std_os::join_path("/a", "b"));
+    std_io::write_lines("/tmp/std_lines.txt", w);
+    print(arr_len(std_io::read_lines("/tmp/std_lines.txt")));
+    strings rl = std_io::read_lines("/tmp/std_lines.txt");
+    print(rl[1]);
+    return 0;
+}

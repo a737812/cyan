@@ -1,5 +1,24 @@
 # Changelog
 
+## v2.5.0
+
+标准库分层 + 包管理器（"能写软件"档第七步）。
+
+### 标准库 `lib/std/`（Cyan 源码模块，命名空间隔离）
+- `str.cy` → `std_str`：`starts_with` `ends_with` `contains` `repeat` `reverse` `pad_left` `pad_right` `words`（按空白切词， 占位后 `str_split`）`join` `split_lines` `strip_prefix` `strip_suffix` `is_space`。
+- `math.cy` → `std_math`：`clamp` `min3` `max3` `sign` `avg` `abs_diff` `lcm` `is_prime` `factorial` `sum_range`。
+- `list.cy` → `std_list`：`sum` `product` `max_val` `min_val` `index_of` `range(start,end,step)` `filled` `concat` `slice` `join_ints`。
+- `io.cy` → `std_io`：`read_lines`（读失败时 `err_get()` 为 1）`write_lines` `read_ints`。
+- `os.cy` → `std_os`：`env` `basename` `dirname` `ext` `join_path` `last_index`。
+- `std.cy` 伞文件一次 `#include <std.cy>`；编译加 `-I lib/std`（测试脚本与 `cypm build` 自动加）。文档 `docs/stdlib.md`。
+
+### 包管理器 `cypm`（`tools/cypm.py`，`make` 产出 `build/cypm`，`make install` 安装；需 python3）
+- 清单 `cyan.json`（name/version/dependencies）；包为 `dist/<name>-<version>.cypkg`（tar.gz 含 `cyan.json` + `src/`）；解包到 `vendor/<name>/`，编译时 `-I vendor/<name>/src`。
+- 命令：`init` `pack` `add <file.cypkg|dir>` `remove` `install` `list` `build [--out]` `run [args]`。
+- 环境：`CYAN_BIN`、`CYAN_STD`、`CYAN_RUNNER`（QEMU 等）。当前限制：仅本地 `file:` 依赖、无在线注册表与版本求解、平铺安装；见 `docs/cypm.md`。
+- `Makefile`：新增 `build/cypm` 规则；`install` 安装 `cypm` 与 `lib/std/*.cy` 到 `/usr/share/cyan/std`。
+- 测试：新增 `tests/cases/stdlib_std.cy`（标准库全 API 三后端比对）与 `run_tests.sh` 的 `cypm` 端到端用例（pack→init→add→run 输出 42/120）；83 → 85 项。字节码格式不变（CYB v10）。
+
 ## v2.4.0
 
 命名空间 `namespace`（豆包清单最后一个"硬缺口"）。

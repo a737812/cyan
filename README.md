@@ -30,6 +30,7 @@ Hello, Cyan!
 - **结构体数组与 `list` 字段**：`P arr[4];` 元素自动构造、`arr[i].f` 读写；结构体 `list` 字段自动初始化空表；`P b = a;` 赋值按值复制（不再是别名）
 - **图形界面 `gui_*`**：`gui_open/clear/rect/text/flush/poll/close/alert` 单窗口即时模式 API（Linux X11、Windows GDI、macOS alert），运行时动态绑定无需系统头文件，无显示时安全返回 0
 - **FFI（C ABI 动态调用）**：`ffi_open`/`ffi_sym`/`ffi_call`/`ffi_call_i32`/`ffi_to_cstr`/`ffi_from_cstr`/`ffi_free`/`ffi_err` —— dlopen 任意共享库，最多 6 个整数/指针实参的 C 函数调用；失败走可恢复错误
+- **标准库分层 + 包管理器**：`lib/std/`（`std_str` `std_math` `std_list` `std_io` `std_os`，`#include <std.cy>`）、`cypm`（`init/pack/add/remove/install/list/build/run`，`.cypkg` 包 + `cyan.json` + `vendor/`）
 - **命名空间 `namespace`**：`namespace liba { ... }` 内的函数/结构体/全局变为 `liba::name`，多库同名 `helper` 共存，支持 `liba::Point p;` 限定类型与块内自动解析
 - **可恢复错误处理**：`try { ... } catch (e) { ... }` + `throw(msg)`（立即中止当前函数）；未捕获错误以退出码 1 结束并输出 `cyan: uncaught error: …`；失败的 I/O 调置 pending error，编译器在 try 体内每条语句后插检查跳 catch；`err_get()/err_msg()/err_clear()` 可手动检查；fatal trap（除零/越界/空指针）仍终止程序
 - **动态数组 `list`**：可增长列表（`list_push/pop/get/set/insert/remove/len/contains/sort/reverse/clear/join/clone`），句柄扩容后稳定，元素受 GC 追踪，可作为全局/函数参数/返回值/结构体字段
@@ -148,10 +149,11 @@ JIT 递归/调用已不再有堆帧与 C helper 开销：JIT 到 JIT 调用是�
 ```
 include/    cyan.h（字节码定义与加载器）、cyanrt.h（运行时 ABI）、cyan_libc.h、cyanjit.h
 src/        cyanc.c cyanvm.c cyanrt.c cyanjit_x64.c cyanjit_arm64.c cyanaot.c cyanas.c bytecode.c
+lib/std/    标准库（str/math/list/io/os + std.cy 伞文件）
 tests/      run_tests.sh + cases/*.cy（含期望输出）+ errors/*.cy（诊断用例）
 examples/   示例程序
-docs/       language.md、bytecode.md
-tools/      gen_embed.py（把运行时内嵌进 cyanaot）
+docs/       language.md、bytecode.md、stdlib.md、cypm.md
+tools/      gen_embed.py（把运行时内嵌进 cyanaot）、cypm.py（包管理器）
 ```
 
 ## 测试
@@ -161,7 +163,8 @@ tools/      gen_embed.py（把运行时内嵌进 cyanaot）
 1. 对 `tests/cases/*.cy` 逐一编译，分别在**解释器**、**JIT**、**AOT** 三种后端运行并比对期望输出；
 2. 检查 `tests/errors/*.cy` 的诊断信息（`file:line: error: ...`）；
 3. 对 `tests/traps/*.cy` 校验三个后端都以退出码 70 终止并输出同一条 runtime error；
-4. 校验字节码汇编器与字节码加载器（拒绝截断/错误魔数的文件）。
+4. 校验字节码汇编器与字节码加载器（拒绝截断/错误魔数的文件）；
+5. 端到端跑一遍 `cypm`（pack → init → add → run）；
 4. CI 还会交叉编译 AArch64 并用 QEMU 跑同一套测试（覆盖 ARM64 JIT 后端）。
 
 ## 许可
