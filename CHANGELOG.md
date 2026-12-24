@@ -1,5 +1,21 @@
 # Changelog
 
+## v2.1.0
+
+豆包复验 P0/P1 修复。
+
+### 修复
+- **P0：`list` 作为结构体字段为 NULL**：结构体构造（`NEWOBJ`，局部声明与全局 `__init__`）后，编译器为每个 `list` 字段自动 `list_new()` 注入空表——`struct S { list items; }; S s; list_push(s.items, 5);` 直接可用；与 `s.items = list_new();` 兼容。
+- **P1：结构体赋值是别名**：`P b = a;` 与 `b = a;` 现在经 `obj_copy` 复制对象（C 值语义），改 `b.x` 不再影响 `a.x`；函数实参/返回值仍按句柄传。
+- **P1：字段 list 下标类型推断错**：`s.items[i]` 读返回 int 槽、`s.items[i] = v` 支持赋值（`+=` 等复合仍报错提示用 `list_set`）；`p->items[i]` 同样可用。
+- **P1：结构体数组不支持**：`P arr[N];`（局部，1..1024，元素自动构造，`list` 字段自动初始化）；`arr[i].f` 读/写/复合/自增；`P arr[]` 可作函数参数传句柄；不支持全局结构体数组与数组初始化器（明确报错）。
+- 已知限制：结构体数组元素的整体赋值 `arr[i] = x` 仍为句柄别名（字段读写无碍）。
+
+### 字节码（CYB v7）
+- 不新增指令；`NAT_COUNT` 83 → 84，新增 `obj_copy(83)`（`rt_obj_copy`：rt_newarr(n) + 复制字段槽）。`CYB_VERSION` 升至 7。
+- 结构体数组元素初始化由编译器展开为 `NEWARR` + 每元素 `DUP/PUSH i/PUSH nfields/NEWOBJ/[list 字段初始化]/ASTORE`。
+- 测试：新增 `tests/cases/struct_array.cy`、`tests/cases/struct_list_field.cy`（三后端比对，76 → 78 项）。
+
 ## v2.0.0
 
 可恢复错误处理（"能写软件"档第四步）。

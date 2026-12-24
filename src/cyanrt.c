@@ -111,6 +111,7 @@ const unsigned char cyanrt_argc[NAT_COUNT] = {
     /* 80 ERR_MSG      */ 0,
     /* 81 ERR_CLEAR    */ 0,
     /* 82 THROW        */ 1,
+    /* 83 OBJ_COPY     */ 1,
 };
 
 void cyanrt_init(int argc, char **argv) {
@@ -189,6 +190,17 @@ void rt_arr_set(int64_t *a, int64_t i, int64_t v) {
 /* A struct object has the same layout as an array (length in slot [-1]), so
  * the GC marks its fields as roots and frees it like any other array block. */
 int64_t *rt_newobj(int64_t nfields) { return rt_newarr(nfields); }
+/* Struct copy: allocate a fresh object with the same length and copy every
+ * field slot.  Used by struct initialisation and assignment so `P b = a;`
+ * gives b its own object (C value semantics). */
+int64_t rt_obj_copy(int64_t hh) {
+    int64_t *o = (int64_t *)(intptr_t)hh;
+    if (!o) cyanrt_trap("null struct dereference");
+    int64_t n = o[-1];
+    int64_t *c = rt_newarr(n);
+    for (int64_t i = 0; i < n; i++) c[i] = o[i];
+    return (int64_t)(intptr_t)c;
+}
 int64_t rt_fget(int64_t h, int64_t idx) {
     const int64_t *o = (const int64_t *)(intptr_t)h;
     if (!o) cyanrt_trap("null struct dereference");
@@ -953,6 +965,7 @@ int64_t cyanrt_native(int idx, const int64_t *a, int argc) {
     case NAT_ERR_MSG: return str_from_buf(g_err_text, strlen(g_err_text));
     case NAT_ERR_CLEAR: g_err_flag = 0; g_err_text[0] = 0; return 0;
     case NAT_THROW: rt_set_err(sdata(a[0])); return 0;
+    case NAT_OBJ_COPY: return rt_obj_copy(a[0]);
     case NAT_FILE_APPEND: {
         const char *path = sdata(a[0]);
         FILE *f = fopen(path, "ab");

@@ -91,7 +91,8 @@ enum {
     NAT_ERR_MSG = 80,     /* err_msg()                -> string (message of pending error) */
     NAT_ERR_CLEAR = 81,   /* err_clear()              -> 0 */
     NAT_THROW = 82,       /* throw(msg)               -> 0 (sets error state; caught by try/catch) */
-    NAT_COUNT = 83
+    NAT_OBJ_COPY = 83,    /* struct copy: called by compiler on struct assignment / init */
+    NAT_COUNT = 84
 };
 
 /* Arity of each native, indexed by NAT_*. */
@@ -99,6 +100,7 @@ extern const unsigned char cyanrt_argc[NAT_COUNT];
 
 /* Struct objects (flat: nfields 64-bit slots, length stored at [-1]) and raw pointers. */
 int64_t *rt_newobj(int64_t nfields);
+int64_t rt_obj_copy(int64_t h);
 int64_t rt_fget(int64_t h, int64_t idx);
 void rt_fset(int64_t h, int64_t idx, int64_t v);
 int64_t rt_pload(int64_t addr);
