@@ -12,5 +12,12 @@ int main() {
     gnames[1] = "bbb";
     print_str(gnames[0]);
     print_int(str_len(gnames[1]));
+    int a = 4; int b = 5; int c = 6;
+    {
+        string payload = "payload-" + to_str(a + b + c);
+        gc();
+        print_str(payload);
+        print_int(str_len(payload));
+    }
     return 0;
 }

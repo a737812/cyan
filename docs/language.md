@@ -25,13 +25,16 @@ Cyan 是静态类型、面向过程的编译型语言：源码（`.cy`）由 `cy
 
 | 指令 | 说明 |
 |---|---|
-| `#include "path"` | 以当前文件所在目录为基准包含另一个文件（最多嵌套 16 层） |
+| `#include "path"` | 包含另一个文件（最多嵌套 16 层）：先在当前文件目录找，找不到再依次搜索 `cyanc -I <dir>` 指定的目录。同一解析路径只展开一次（include-once），重复 `#include` 安全 |
 | `#define NAME VALUE` | 定义对象式宏（VALUE 为当行剩余文本，可为空）；后续行中完整标识符会被替换，最多 8 轮展开 |
 | `#undef NAME` | 删除宏 |
+| `#ifdef NAME` / `#ifndef NAME` / `#else` / `#endif` | 条件编译（可嵌套 32 层）；未激活分支里的指令与代码被忽略 |
 | `#error msg...` | 立即报错退出 |
 | `#pragma ...` | 忽略 |
 
 宏替换不会作用于字符串/字符字面量与注释内部。未识别的指令会报错。
+`cyanc --lib file.cy` 可把没有 `main` 的文件编译为库单元（`__init__` 只执行全局初始化）；
+`cyanc --check file.cy` 只做解析/类型检查不写输出；`cyanc -I dir` 可重复指定包含目录。
 所有编译诊断均输出原始文件的 `path:line: error: ...`（包括 `#include` 展开的代码）。
 
 ## 3. 类型
@@ -164,7 +167,8 @@ int total(string names[], int n) { /* string a[] 形参是 strings 数组 */ }
 | `sleep_ms(ms)` | int | 睡眠毫秒 |
 | `exit(code)` | — | 立即退出（低 8 位为状态码） |
 | `file_read(path)` | string | 读整个文件（上限 256 MiB，超出为运行时错误；打开失败返回空串） |
-| `file_write(path, data)` | int | 写文件（成功 1，失败 0） |
+| `file_write(path, data)` | int | 写文件（覆盖；成功 1，失败 0） |
+| `file_append(path, data)` | int | 在文件末尾追加（不存在则创建；成功 1，失败 0） |
 | `file_exists(path)` | int | 文件是否存在且可读 |
 | `getenv(name)` | string | 环境变量（未设置返回空串） |
 | `arg_count()` | int | 命令行参数个数（不含程序本身） |

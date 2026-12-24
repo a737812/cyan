@@ -173,6 +173,21 @@ static char *read_whole_file(const char *path, long *sz) {
     return buf;
 }
 
+static const char *g_incdirs[16];
+static int g_nincdirs = 0;
+static char *g_incseen[256];
+static int g_nincseen = 0;
+static int pp_readable(const char *p) {
+    FILE *f = fopen(p, "rb");
+    if (!f) return 0;
+    fclose(f);
+    return 1;
+}
+static int pp_seen(const char *p) {
+    for (int i = 0; i < g_nincseen; i++) if (strcmp(g_incseen[i], p) == 0) return 1;
+    return 0;
+}
+
 static char *preprocess_file(const char *path, int depth) {
     if (depth > 16) {
         fprintf(stderr, "cyanc: error: #include nested too deeply (max 16) while opening '%s'\n", path);
@@ -191,6 +206,7 @@ static char *preprocess_file(const char *path, int depth) {
     else dir[0] = 0;
     StrBuf b = {0};
     int lineno = 0;
+    int cond[32], ncond = 0;      /* #ifdef/#ifndef stack: 0 active, 1 try-else, 2 done */
     char *p = src;
     while (*p) {
         char *nl = strchr(p, '\n');
@@ -205,7 +221,9 @@ static char *preprocess_file(const char *path, int depth) {
         lineno++;
         char *q = line;
         while (*q == ' ' || *q == '\t' || *q == '\r') q++;
+        int skipping = (ncond > 0 && cond[ncond - 1] != 0);
         if (*q != '#') {
+            if (skipping) { emit_pp_line(&b, path, lineno, ""); continue; }
             char *ex = expand_line(line);
             emit_pp_line(&b, path, lineno, ex);
             free(ex);
@@ -213,6 +231,38 @@ static char *preprocess_file(const char *path, int depth) {
         }
         q++;
         while (*q == ' ' || *q == '\t') q++;
+        if ((strncmp(q, "ifdef", 5) == 0 || strncmp(q, "ifndef", 6) == 0) &&
+            (q[strncmp(q, "ifdef", 5) == 0 ? 5 : 6] == ' ' || q[strncmp(q, "ifdef", 5) == 0 ? 5 : 6] == '\t')) {
+            int isndef = q[2] == 'n';
+            q += isndef ? 6 : 5;
+            while (*q == ' ' || *q == '\t') q++;
+            char nm[64];
+            size_t n = strcspn(q, " \t\r");
+            if (n >= sizeof(nm)) n = sizeof(nm) - 1;
+            memcpy(nm, q, n); nm[n] = 0;
+            if (!nm[0]) { fprintf(stderr, "cyanc: %s:%d: error: #ifdef needs a macro name\n", path, lineno); exit(1); }
+            if (ncond >= 32) { fprintf(stderr, "cyanc: %s:%d: error: #ifdef nested too deeply\n", path, lineno); exit(1); }
+            int parent_active = (ncond == 0 || cond[ncond - 1] == 0);
+            int isdef = macro_find(nm) >= 0;
+            int act = parent_active && (isndef ? !isdef : isdef);
+            cond[ncond++] = act ? 0 : (parent_active ? 1 : 2);
+            emit_pp_line(&b, path, lineno, "");
+            continue;
+        }
+        if (strncmp(q, "else", 4) == 0 && (q[4] == 0 || q[4] == ' ' || q[4] == '\t' || q[4] == '\r')) {
+            if (ncond == 0) { fprintf(stderr, "cyanc: %s:%d: error: #else without #ifdef\n", path, lineno); exit(1); }
+            if (cond[ncond - 1] == 1) cond[ncond - 1] = 0;
+            else if (cond[ncond - 1] == 0) cond[ncond - 1] = 2;
+            emit_pp_line(&b, path, lineno, "");
+            continue;
+        }
+        if (strncmp(q, "endif", 5) == 0 && (q[5] == 0 || q[5] == ' ' || q[5] == '\t' || q[5] == '\r')) {
+            if (ncond == 0) { fprintf(stderr, "cyanc: %s:%d: error: #endif without #ifdef\n", path, lineno); exit(1); }
+            ncond--;
+            emit_pp_line(&b, path, lineno, "");
+            continue;
+        }
+        if (skipping) { emit_pp_line(&b, path, lineno, ""); continue; }
         if (strncmp(q, "include", 7) == 0 && (q[7] == ' ' || q[7] == '\t' || q[7] == '"' || q[7] == '<')) {
             q += 7;
             while (*q == ' ' || *q == '\t') q++;
@@ -225,9 +275,23 @@ static char *preprocess_file(const char *path, int depth) {
             if (!e) { fprintf(stderr, "cyanc: %s:%d: error: unterminated #include\n", path, lineno); exit(1); }
             *e = 0;
             char full[1024];
-            if (q[0] == '/' || !dir[0]) snprintf(full, sizeof(full), "%s", q);
-            else snprintf(full, sizeof(full), "%s/%s", dir, q);
+            full[0] = 0;
+            if (q[0] == '/') snprintf(full, sizeof(full), "%s", q);
+            else {
+                if (dir[0]) snprintf(full, sizeof(full), "%s/%s", dir, q);
+                else snprintf(full, sizeof(full), "%s", q);
+                if (!pp_readable(full)) {
+                    for (int id_i = 0; id_i < g_nincdirs; id_i++) {
+                        char cand[1024];
+                        snprintf(cand, sizeof(cand), "%s/%s", g_incdirs[id_i], q);
+                        if (pp_readable(cand)) { snprintf(full, sizeof(full), "%s", cand); break; }
+                    }
+                }
+            }
             emit_pp_line(&b, path, lineno, "");
+            /* include-once: the same resolved file is expanded only the first time */
+            if (pp_seen(full)) continue;
+            if (g_nincseen < 256) g_incseen[g_nincseen++] = strdup(full);
             char *sub = preprocess_file(full, depth + 1);
             sb_adds(&b, sub);
             free(sub);
@@ -281,6 +345,7 @@ static char *preprocess_file(const char *path, int depth) {
             exit(1);
         }
     }
+    if (ncond != 0) { fprintf(stderr, "cyanc: %s: error: unterminated #ifdef/#ifndef\n", path); exit(1); }
     free(src);
     if (!b.s) b.s = strdup("");
     return b.s;
@@ -563,6 +628,7 @@ static const Builtin builtins[] = {
     { "make_dir",   NAT_MAKE_DIR,   1, TY_INT,  {TY_STR} },
     { "remove_file",NAT_REMOVE_FILE,1, TY_INT,  {TY_STR} },
     { "remove_dir", NAT_REMOVE_DIR, 1, TY_INT,  {TY_STR} },
+    { "file_append",NAT_FILE_APPEND,2, TY_INT,  {TY_STR, TY_STR} },
     { "cwd",        NAT_CWD,        0, TY_STR,  {0} },
     { NULL, 0, 0, 0, {0} }
 };
@@ -574,6 +640,7 @@ static int parse_type(void);
 
 static int g_scope[256];        /* lexical scope depth of each local slot */
 static int g_scope_cur = 0;
+static int g_max_locals = 0;    /* high-water mark of local slots (nlocals for the whole function) */
 static int find_local(const char *name) {
     /* innermost visible declaration first (shadowing) */
     for (int i = nlocals - 1; i >= 0; i--)
@@ -593,7 +660,9 @@ static int add_local(const char *name, int ty, int line) {
     locals[nlocals].type = ty;
     locals[nlocals].slot = nlocals;
     g_scope[nlocals] = g_scope_cur;
-    return nlocals++;
+    nlocals++;
+    if (nlocals > g_max_locals) g_max_locals = nlocals;
+    return nlocals - 1;
 }
 
 static const char *tyname(int ty) {
@@ -645,7 +714,9 @@ static int hidden_slot(const char *tag, int td) {
     locals[nlocals].type = TY_INT;
     locals[nlocals].slot = nlocals;
     g_scope[nlocals] = g_scope_cur;
-    return nlocals++;
+    nlocals++;
+    if (nlocals > g_max_locals) g_max_locals = nlocals;
+    return nlocals - 1;
 }
 static int g_tmpdepth = 0;
 
@@ -1552,6 +1623,7 @@ static void parse_function(int rettype) {
     expect("(");
     nlocals = 0;
     g_scope_cur = 0;
+    g_max_locals = 0;
     int nparams = 0;
     if (!is_p(")")) {
         if (is_kw("void") && peek(1)->kind == TK_PUNCT && strcmp(peek(1)->text, ")") == 0) {
@@ -1598,7 +1670,7 @@ static void parse_function(int rettype) {
     /* implicit return 0 */
     emit1(OP_PUSH); emit32(0);
     emit1(OP_RET);
-    funcs[fi].nlocals = nlocals;
+    funcs[fi].nlocals = g_max_locals;   /* include slots used inside nested blocks */
     if (strcmp(name, "main") == 0) saw_main = fi;
     g_out = NULL;
     g_cur_ret = TY_INT;
@@ -1687,7 +1759,7 @@ static void build_init_function(void) {
         }
         emit1(OP_GSTORE); emit32((uint32_t)g->gidx);
     }
-    emit1(OP_CALL); emit32((uint32_t)saw_main);
+    if (saw_main >= 0) { emit1(OP_CALL); emit32((uint32_t)saw_main); }
     emit1(OP_RET);
     g_out = NULL;
     funcs[fi].nlocals = 0;
@@ -1706,14 +1778,21 @@ static void write_str(FILE *f, const char *s) {
 
 int main(int argc, char **argv) {
     const char *in = NULL, *ou = NULL;
-    int emit_pp = 0;
+    int emit_pp = 0, allow_lib = 0, check_only = 0;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) ou = argv[++i];
         else if (strcmp(argv[i], "-E") == 0) emit_pp = 1;
+        else if (strcmp(argv[i], "-I") == 0 && i + 1 < argc) { if (g_nincdirs < 16) g_incdirs[g_nincdirs++] = argv[++i]; }
+        else if (strncmp(argv[i], "-I", 2) == 0 && argv[i][2]) { if (g_nincdirs < 16) g_incdirs[g_nincdirs++] = argv[i] + 2; }
+        else if (strcmp(argv[i], "--lib") == 0) allow_lib = 1;
+        else if (strcmp(argv[i], "--check") == 0) check_only = 1;
         else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
-            printf("usage: cyanc <source.cy> [-o <out.cyb>] [-E]\n"
+            printf("usage: cyanc <source.cy> [-o <out.cyb>] [-E] [-I <dir>] [--lib] [--check]\n"
                    "  -o <file>   write bytecode to <file> (default: source name with .cyb)\n"
                    "  -E          preprocess only, write expanded source to stdout\n"
+                   "  -I <dir>    add a directory to the #include search path (repeatable)\n"
+                   "  --lib       allow compiling a library unit with no main()\n"
+                   "  --check     parse and type-check only; do not write output\n"
                    "  --version   print version\n");
             return 0;
         }
@@ -1754,9 +1833,10 @@ int main(int argc, char **argv) {
             fprintf(stderr, "cyanc: %s: error: undefined function '%s'\n", in, funcs[i].name);
             return 1;
         }
-    if (saw_main < 0) { fprintf(stderr, "cyanc: %s: error: no main function\n", in); return 1; }
+    if (saw_main < 0 && !allow_lib) { fprintf(stderr, "cyanc: %s: error: no main function (use --lib for a library unit)\n", in); return 1; }
     build_init_function();
     int entry = nfunc - 1;
+    if (check_only) return 0;
 
     FILE *o = fopen(ou, "wb");
     if (!o) { fprintf(stderr, "cyanc: cannot write %s\n", ou); return 1; }

@@ -77,6 +77,7 @@ const unsigned char cyanrt_argc[NAT_COUNT] = {
     /* 46 REMOVE_FILE  */ 1,
     /* 47 CWD          */ 0,
     /* 48 REMOVE_DIR   */ 1,
+    /* 49 FILE_APPEND  */ 2,
 };
 
 void cyanrt_init(int argc, char **argv) {
@@ -705,6 +706,15 @@ int64_t cyanrt_native(int idx, const int64_t *a, int argc) {
         return rt_cwd();
     case NAT_REMOVE_DIR:
         return rmdir(sdata(a[0])) == 0 ? 1 : 0;
+    case NAT_FILE_APPEND: {
+        const char *path = sdata(a[0]);
+        FILE *f = fopen(path, "ab");
+        if (!f) return 0;
+        rt_size_t n = strlen(sdata(a[1]));
+        rt_size_t w = n ? fwrite(sdata(a[1]), 1, n, f) : 0;
+        fclose(f);
+        return w == n ? 1 : 0;
+    }
     case NAT_SLEEP_MS:
         if (a[0] > 0) usleep((unsigned int)(a[0] * 1000));
         return 0;

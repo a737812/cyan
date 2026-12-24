@@ -57,7 +57,8 @@ enum {
     NAT_REMOVE_FILE = 46, /* remove_file(path)        -> int (1 ok / 0 fail) */
     NAT_CWD = 47,         /* cwd()                    -> string */
     NAT_REMOVE_DIR = 48,  /* remove_dir(path)         -> int (1 ok / 0 fail) */
-    NAT_COUNT = 49
+    NAT_FILE_APPEND = 49, /* file_append(path, data)  -> int (1 ok / 0 fail) */
+    NAT_COUNT = 50
 };
 
 /* Arity of each native, indexed by NAT_*. */
