@@ -15,7 +15,7 @@ static Tok *toks; static int ntok, tpos;
 
 static const char *keywords[] = { "int", "string", "void", "if", "else", "while", "for",
     "return", "break", "continue", "do", "switch", "case", "default",
-    "bool", "const", "strings", "true", "false", "struct", "double", "list", NULL };
+    "bool", "const", "strings", "true", "false", "struct", "double", "list", "try", "catch", NULL };
 
 static const char *g_srcname = "<input>";
 typedef struct { const char *file; int lineno; } LineMap;
@@ -707,6 +707,10 @@ static const Builtin builtins[] = {
     { "list_contains",NAT_LIST_CONTAINS,2,TY_INT,{TY_LIST, 0} },
     { "list_join",  NAT_LIST_JOIN,  2, TY_STR,  {TY_LIST, TY_STR} },
     { "list_clone", NAT_LIST_CLONE, 1, TY_LIST, {TY_LIST} },
+    { "throw",      NAT_THROW,      1, TY_INT,  {TY_STR} },
+    { "err_get",    NAT_ERR_GET,    0, TY_INT,  {0} },
+    { "err_msg",    NAT_ERR_MSG,    0, TY_STR,  {0} },
+    { "err_clear",  NAT_ERR_CLEAR,  0, TY_INT,  {0} },
     { NULL, 0, 0, 0, {0} }
 };
 
@@ -1723,9 +1727,68 @@ static void mark_line(int line) {
     f->nlines++;
 }
 
+#define TRY_MAX_JUMPS 512
+static int g_try_cur = 0;
+static uint32_t g_try_jmps[16][TRY_MAX_JUMPS];
+static int g_try_nj[16];
+
+/* try { ... } catch (e) { ... }
+ * Recoverable errors (throw(msg) and failing I/O builtins) set a pending error
+ * instead of aborting.  Every statement compiled inside a try body is followed
+ * by an err_get() check that jumps to the catch handler; catch receives the
+ * message in e (string) and clears the error. */
+static void parse_try_stmt(void) {
+    int line = cur()->line;
+    next(); /* try */
+    if (!is_p("{")) die(line, "expected '{' after 'try'");
+    if (g_try_cur >= 16) die(line, "too many nested try blocks (max 16)");
+    emit1(OP_CALLN); emit32((uint32_t)NAT_ERR_CLEAR);
+    g_try_cur++;
+    g_try_nj[g_try_cur - 1] = 0;
+    parse_block();
+    g_try_cur--;
+    uint32_t jok = emit_jmp(OP_JMP);
+    for (int i = 0; i < g_try_nj[g_try_cur]; i++) patch_here(g_try_jmps[g_try_cur][i]);
+    if (!is_kw("catch")) die(line, "expected 'catch' after try block");
+    next();
+    int hasvar = 0;
+    char cv[64];
+    cv[0] = 0;
+    if (is_p("(")) {
+        next();
+        if (cur()->kind != TK_IDENT) die(cur()->line, "expected identifier in catch clause");
+        snprintf(cv, sizeof(cv), "%.63s", cur()->text);
+        next();
+        expect(")");
+        hasvar = 1;
+    }
+    int saved_n = nlocals;
+    g_scope_cur++;
+    if (hasvar) {
+        int slot = add_local(cv, TY_STR, line);
+        emit1(OP_CALLN); emit32((uint32_t)NAT_ERR_MSG);
+        emit1(OP_STORE); emit16((uint16_t)slot);
+    }
+    emit1(OP_CALLN); emit32((uint32_t)NAT_ERR_CLEAR);
+    parse_block();
+    g_scope_cur--;
+    nlocals = saved_n;
+    patch_here(jok);
+}
+
+static void parse_stmt_inner(void);
 static void parse_stmt(void) {
+    parse_stmt_inner();
+    if (g_try_cur > 0) {
+        emit1(OP_CALLN); emit32((uint32_t)NAT_ERR_GET);
+        uint32_t j = emit_jmp(OP_JNZ);
+        if (g_try_nj[g_try_cur - 1] < TRY_MAX_JUMPS) g_try_jmps[g_try_cur - 1][g_try_nj[g_try_cur - 1]++] = j;
+    }
+}
+static void parse_stmt_inner(void) {
     int line = cur()->line;
     mark_line(line);
+    if (is_kw("try")) { parse_try_stmt(); return; }
     if (is_p("{")) { parse_block(); return; }
     if (is_kw("int") || is_kw("string") || is_kw("bool") || is_kw("strings") || is_kw("const") || is_kw("double") || is_kw("list") || stmt_starts_struct_decl()) { parse_decl(); return; }
     if (is_kw("if")) {
@@ -2008,6 +2071,7 @@ static void parse_function(int rettype) {
     expect("(");
     nlocals = 0;
     g_scope_cur = 0;
+    g_try_cur = 0;
     g_max_locals = 0;
     int nparams = 0;
     if (!is_p(")")) {

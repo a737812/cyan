@@ -1,4 +1,4 @@
-# Cyan 字节码规范（CYB v5）
+# Cyan 字节码规范（CYB v6）
 
 Cyan 程序以 `.cyb` 文件分发，由 `cyanvm`（解释器 / JIT）执行，或由 `cyanaot` 翻译为原生可执行文件。
 本文档描述文件格式、指令集与运行时 ABI —— 它们共同构成 `1.0` 版的稳定接口。
@@ -195,8 +195,12 @@ Cyan 程序以 `.cyb` 文件分发，由 `cyanvm`（解释器 / JIT）执行，�
 | 76 | `list_get_str` | 2 | string（同 list_get，类型标注为 string） |
 | 77 | `list_join` | 2 | string |
 | 78 | `list_clone` | 1 | list |
+| 79 | `err_get` | 0 | int（0/1：是否有 pending error） |
+| 80 | `err_msg` | 0 | string |
+| 81 | `err_clear` | 0 | 0 |
+| 82 | `throw` | 1 | 0（设置 pending error） |
 
-参数个数由 `cyanrt_argc[79]`（`NAT_COUNT`）给出，解释器、JIT 与 AOT 读取同一张表。
+参数个数由 `cyanrt_argc[83]`（`NAT_COUNT`）给出，解释器、JIT 与 AOT 读取同一张表。
 调用约定：参数在栈上按从左到右排列（最左参数在栈较低处），返回值由运行时压栈。
 
 ## 5. 函数调用约定
@@ -216,7 +220,7 @@ Cyan 程序以 `.cyb` 文件分发，由 `cyanvm`（解释器 / JIT）执行，�
 
 ## 6. 版本与兼容性
 
-- 魔数 `CYAN` + 版本 5 的文件由 1.9 及之后所有工具互认（v2 增加行号表，v3 增加结构体/指针指令，v4 不新增指令但扩展原生辅助表至 64 项，v5 扩展原生辅助表至 79 项用于动态 list）；
+- 魔数 `CYAN` + 版本 6 的文件由 2.0 及之后所有工具互认（v2 增加行号表，v3 增加结构体/指针指令，v4/v5/v6 均不新增指令，分别把原生辅助表扩到 64（浮点）/79（list）/83（可恢复错误）项）；
   旧版本文件会被以 `unsupported version N` 拒绝。
 - 新增指令或改变原生函数编号需要提升版本号。
 - 前身 AetherRT 的 `AEBC` 字节码与本规范不兼容（加载器会明确拒绝）。

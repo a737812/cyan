@@ -1,5 +1,26 @@
 # Changelog
 
+## v2.0.0
+
+可恢复错误处理（"能写软件"档第四步）。
+
+### 语言
+- 新语句 **`try { ... } catch (e) { ... }`**（`catch` 可省略变量写作 `catch { ... }`；`e` 为 `string`，作用域限于 catch 块；最多 16 层嵌套）。
+- 新内建：`throw(msg)`（设置 pending error）、`err_get()`（0/1）、`err_msg()`（消息）、`err_clear()`。
+- **可恢复错误与 fatal trap 分离**：`throw` 与失败的 I/O 内建（`file_read`/`file_write`/`file_append`/`make_dir`/`remove_file`/`remove_dir`）设置 pending error 并继续执行（返回 `""`/`0`）；除零、越界、空指针、递归过深等 fatal trap 不变，仍以退出码 70 终止。
+- 机制：try 体内每条语句之后由编译器插入 `err_get()` 检查，非 0 则跳到 catch；进入 try 时先清除旧的 pending error；catch 入口取 `err_msg()` 存入 `e` 后 `err_clear()`。
+- 不在 try 中时错误状态仍可读，即错误码风格：
+
+```c
+string s = file_read("x.txt");
+if (err_get()) { print("read failed: " + err_msg()); err_clear(); }
+```
+
+### 运行时 / 字节码（CYB v6）
+- 不新增字节码指令；`NAT_COUNT` 79 → 83：`err_get(79) err_msg(80) err_clear(81) throw(82)`。`CYB_VERSION` 升至 6。
+- 运行时错误状态为固定 512 字节消息缓冲（不占堆、不需 GC 根）。
+- 测试：新增 `tests/cases/try_catch.cy`（三后端比对，覆盖 throw/嵌套函数抛出/I/O 失败/循环内抛出/err_* 手动 API）、错误用例 `try_no_catch`（74 → 76 项）。
+
 ## v1.9.0
 
 动态数组 `list`（"能写软件"档第三步）。

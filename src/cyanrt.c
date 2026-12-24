@@ -107,6 +107,10 @@ const unsigned char cyanrt_argc[NAT_COUNT] = {
     /* 76 LIST_GET_STR */ 2,
     /* 77 LIST_JOIN    */ 2,
     /* 78 LIST_CLONE   */ 1,
+    /* 79 ERR_GET      */ 0,
+    /* 80 ERR_MSG      */ 0,
+    /* 81 ERR_CLEAR    */ 0,
+    /* 82 THROW        */ 1,
 };
 
 void cyanrt_init(int argc, char **argv) {
@@ -808,6 +812,21 @@ int64_t rt_list_clone(int64_t hh) {
     return nh;
 }
 
+/* ---------------- recoverable error state ----------------
+ * `throw(msg)` and failing I/O builtins set a pending error instead of
+ * aborting.  Compiler-emitted checks after each statement inside a try block
+ * jump to the catch handler when err_get() is non-zero; catch clears it. */
+static int g_err_flag = 0;
+static char g_err_text[512];
+static void rt_set_err(const char *msg) {
+    g_err_flag = 1;
+    if (!msg) msg = "";
+    rt_size_t n = strlen(msg);
+    if (n >= sizeof(g_err_text)) n = sizeof(g_err_text) - 1;
+    memcpy(g_err_text, msg, n);
+    g_err_text[n] = 0;
+}
+
 int64_t cyanrt_native(int idx, const int64_t *a, int argc) {
     (void)argc;
     switch (idx) {
@@ -883,13 +902,19 @@ int64_t cyanrt_native(int idx, const int64_t *a, int argc) {
     case NAT_DIR_LIST:
         return rt_dir_list(a[0]);
     case NAT_MAKE_DIR:
-        return mkdir(sdata(a[0]), 493u) == 0 ? 1 : 0;
+        if (mkdir(sdata(a[0]), 493u) == 0) return 1;
+        rt_set_err("make_dir failed");
+        return 0;
     case NAT_REMOVE_FILE:
-        return unlink(sdata(a[0])) == 0 ? 1 : 0;
+        if (unlink(sdata(a[0])) == 0) return 1;
+        rt_set_err("remove_file failed");
+        return 0;
     case NAT_CWD:
         return rt_cwd();
     case NAT_REMOVE_DIR:
-        return rmdir(sdata(a[0])) == 0 ? 1 : 0;
+        if (rmdir(sdata(a[0])) == 0) return 1;
+        rt_set_err("remove_dir failed");
+        return 0;
     case NAT_FADD: return rt_d_to_bits(rt_dbits_to_d(a[0]) + rt_dbits_to_d(a[1]));
     case NAT_FSUB: return rt_d_to_bits(rt_dbits_to_d(a[0]) - rt_dbits_to_d(a[1]));
     case NAT_FMUL: return rt_d_to_bits(rt_dbits_to_d(a[0]) * rt_dbits_to_d(a[1]));
@@ -924,14 +949,19 @@ int64_t cyanrt_native(int idx, const int64_t *a, int argc) {
     case NAT_LIST_GET_STR: return rt_list_get(a[0], a[1]);
     case NAT_LIST_JOIN: return rt_list_join(a[0], a[1]);
     case NAT_LIST_CLONE: return rt_list_clone(a[0]);
+    case NAT_ERR_GET: return g_err_flag ? 1 : 0;
+    case NAT_ERR_MSG: return str_from_buf(g_err_text, strlen(g_err_text));
+    case NAT_ERR_CLEAR: g_err_flag = 0; g_err_text[0] = 0; return 0;
+    case NAT_THROW: rt_set_err(sdata(a[0])); return 0;
     case NAT_FILE_APPEND: {
         const char *path = sdata(a[0]);
         FILE *f = fopen(path, "ab");
-        if (!f) return 0;
+        if (!f) { rt_set_err("file_append: cannot open file"); return 0; }
         rt_size_t n = strlen(sdata(a[1]));
         rt_size_t w = n ? fwrite(sdata(a[1]), 1, n, f) : 0;
         fclose(f);
-        return w == n ? 1 : 0;
+        if (w != n) { rt_set_err("file_append: write failed"); return 0; }
+        return 1;
     }
     case NAT_SLEEP_MS:
         if (a[0] > 0) usleep((unsigned int)(a[0] * 1000));
@@ -943,7 +973,7 @@ int64_t cyanrt_native(int idx, const int64_t *a, int argc) {
         rt_size_t rd;
         int64_t h;
         CStr *s;
-        if (!f) return str_from_buf("", 0);
+        if (!f) { rt_set_err("file_read: cannot open file"); return str_from_buf("", 0); }
         fseek(f, 0, RT_SEEK_END);
         sz = ftell(f);
         fseek(f, 0, RT_SEEK_SET);
@@ -961,7 +991,7 @@ int64_t cyanrt_native(int idx, const int64_t *a, int argc) {
         const char *path = sdata(a[0]);
         const char *data = sdata(a[1]);
         FILE *f = *path ? fopen(path, "wb") : (FILE *)0;
-        if (!f) return 0;
+        if (!f) { rt_set_err("file_write: cannot open file"); return 0; }
         if (data) fwrite(data, 1, (rt_size_t)s_len(a[1]), f);
         fclose(f);
         return 1;

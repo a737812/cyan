@@ -87,7 +87,11 @@ enum {
     NAT_LIST_GET_STR = 76,/* list_get_str(xs, i)      -> string */
     NAT_LIST_JOIN = 77,   /* list_join(xs, sep)       -> string */
     NAT_LIST_CLONE = 78,  /* list_clone(xs)           -> list */
-    NAT_COUNT = 79
+    NAT_ERR_GET = 79,     /* err_get()                -> int (0/1, a recoverable error is pending) */
+    NAT_ERR_MSG = 80,     /* err_msg()                -> string (message of pending error) */
+    NAT_ERR_CLEAR = 81,   /* err_clear()              -> 0 */
+    NAT_THROW = 82,       /* throw(msg)               -> 0 (sets error state; caught by try/catch) */
+    NAT_COUNT = 83
 };
 
 /* Arity of each native, indexed by NAT_*. */

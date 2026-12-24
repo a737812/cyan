@@ -108,6 +108,23 @@ x++;  ++x;  x--;  --x;  a[i]++;  ++a[i];  ...
 无匹配且有 `default` 则跳到 `default`，没有 `default` 则跳到 switch 结束。重复的 `case` 值或重复的 `default`
 会被编译器拒绝。
 
+### 5.1 可恢复错误处理（`try` / `catch` / `throw`）
+
+```c
+try {
+    string s = file_read("/no/such/file");   // 失败：设置 pending error 并返回 ""
+    print(s);
+} catch (e) {                                 // e 是 string（也可省略成 catch { ... }）
+    print("failed: " + e);
+}
+```
+- **可恢复错误**与 fatal trap 分开：`throw(msg)` 以及失败的 I/O 内建（`file_read` / `file_write` / `file_append` / `make_dir` / `remove_file` / `remove_dir`，失败时设置错误并各自返回 `""`/`0`）会设置一个 pending error（`err_get()` 为 1，`err_msg()` 为消息字符串），程序继续执行。
+- `try { ... } catch (e) { ... }`：try 体内**每条语句执行后**都由编译器插入 `err_get()` 检查，若有 pending error 立即跳到 catch；`e` 收到 `err_msg()` 的字符串，随后错误被清除（`err_clear()`）。try 块入口会先清除之前遗留的错误状态。
+- catch 变量 `e` 的作用域限于 catch 块；可嵌套（最多 16 层 try）。
+- 没有 try 包裹时，pending error 仍然设置，可用 `err_get()` / `err_msg()` / `err_clear()` 手动检查与清除（错误码风格）。
+- 注意：**fatal trap 仍然终止程序**（除零、数组越界、空指针、递归过深等，见 §9），不会被 catch 捕获。
+- 被 `throw` 中断的语句：该语句剩余的表达式的副作用可能已发生（检测点在语句边界）。
+
 ## 6. 赋值与自增
 
 - 简单赋值要求两侧类型一致（`strings` 与 `string` 之间在取用 `str_split` 结果时允许自动切换）。
@@ -155,6 +172,10 @@ int total(string names[], int n) { /* string a[] 形参是 strings 数组 */ }
 | `list_contains(xs, v)` | int | 是否包含（按原始槽值比较，0/1） |
 | `list_join(xs, sep)` | string | 把字符串元素用 sep 连接 |
 | `list_clone(xs)` | list | 浅拷贝 |
+| `throw(msg)` | int | 设置 pending error（`msg` 为 string），返回 0；由 try/catch 捕获 |
+| `err_get()` | int | 是否有 pending error（0/1） |
+| `err_msg()` | string | pending error 的消息（无错误时为空串） |
+| `err_clear()` | int | 清除 pending error，返回 0 |
 | `double_to_int(x)` | int | 浮点向零截断为整数 |
 | `puts(s)` | int | 打印字符串，不换行 |
 | `read_line()` | string | 从标准输入读一行（去掉行尾换行；EOF 返回空串并置 `eof()` 为 1） |
