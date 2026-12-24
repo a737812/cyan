@@ -73,7 +73,7 @@ cyanas prog.cya -o prog.cyb      # 从字节码汇编
 
 | 变量 | 作用 |
 |---|---|
-| `CYAN_JIT=0` | 禁用 JIT，强制用解释器 |
+| `CYAN_JIT=0` | 禁用 JIT，强制用解释器（只有 `0` 走解释器；`CYAN_JIT=1` 与不设置等价，均为 JIT） |
 | `CYAN_JIT_DUMP=1` | 打印 JIT 生成的机器码（调试） |
 | `CYAN_NO_AOT=1` | `tests/run_tests.sh` 跳过 AOT 测试 |
 | `CYAN_BIN=dir` | 测试脚本使用的产物目录（默认 `build/`） |
