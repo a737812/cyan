@@ -92,7 +92,14 @@ enum {
     NAT_ERR_CLEAR = 81,   /* err_clear()              -> 0 */
     NAT_THROW = 82,       /* throw(msg)               -> 0 (sets error state; caught by try/catch) */
     NAT_OBJ_COPY = 83,    /* struct copy: called by compiler on struct assignment / init */
-    NAT_COUNT = 84
+    NAT_FFI_OPEN = 84,    /* ffi_open(path)           -> handle (0 on failure, err set) */
+    NAT_FFI_SYM = 85,     /* ffi_sym(handle, name)    -> fn ptr (0 on failure, err set) */
+    NAT_FFI_CALL = 86,    /* ffi_call(fn, a0..a5)     -> int (6 int/pointer args, int/pointer result) */
+    NAT_FFI_TO_CSTR = 87, /* ffi_to_cstr(s)           -> char* (malloc copy; free with ffi_free) */
+    NAT_FFI_FROM_CSTR = 88,/* ffi_from_cstr(p)        -> string (copies strlen bytes; NULL -> "") */
+    NAT_FFI_FREE = 89,    /* ffi_free(p)              -> 0 */
+    NAT_FFI_CALL_I32 = 90,/* ffi_call_i32(fn,a0..a5)  -> int (C fn returning 32-bit int, sign-extended) */
+    NAT_COUNT = 91
 };
 
 /* Arity of each native, indexed by NAT_*. */

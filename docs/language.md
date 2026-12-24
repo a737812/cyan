@@ -126,6 +126,20 @@ try {
 - 注意：**fatal trap 仍然终止程序**（除零、数组越界、空指针、递归过深等，见 §9），不会被 catch 捕获。
 - 被 `throw` 中断的语句：该语句剩余的表达式的副作用可能已发生（检测点在语句边界）。
 
+### 5.2 FFI（C ABI 动态调用）
+
+```c
+int h = ffi_open("");                      // 主程序/全局符号（或 "libm.so.6" 等）
+int fn = ffi_sym(h, "strlen");
+int cs = ffi_to_cstr("hello");
+print(ffi_call(fn, cs));                   // 5
+ffi_free(cs);
+```
+- 仅支持 **整数/指针实参（≤6 个）与整数/指针返回值**；浮点实参/返回、按值结构体、可变参数函数不支持。
+- 返回值是 C `int`（32 位）的函数用 `ffi_call_i32`（符号扩展，`strcmp` 等返回负数才正确）；返回 `long`/指针用 `ffi_call`。
+- 失败（`dlopen`/`dlsym` 找不到）不 trap，而是设置 pending error，`ffi_err()` 取消息（也可配合 `try/catch`）。
+- AOT 产物以动态链接方式调用系统 libc（glibc ≥ 2.34 / musl 均自带 `dlopen`）。
+
 ## 6. 赋值与自增
 
 - 简单赋值要求两侧类型一致（`strings` 与 `string` 之间在取用 `str_split` 结果时允许自动切换）。
@@ -177,6 +191,13 @@ int total(string names[], int n) { /* string a[] 形参是 strings 数组 */ }
 | `err_get()` | int | 是否有 pending error（0/1） |
 | `err_msg()` | string | pending error 的消息（无错误时为空串） |
 | `err_clear()` | int | 清除 pending error，返回 0 |
+| `ffi_open(path)` | int | `dlopen`：打开动态库，返回句柄（`path` 为 `""` 时打开主程序/全局符号表；失败返回 0 并设置 pending error，消息见 `ffi_err()`） |
+| `ffi_sym(handle, name)` | int | `dlsym`：取符号地址（失败返回 0 并设置 error） |
+| `ffi_call(fn [, a1..a6])` | int | 调用 C 函数：最多 6 个整数/指针实参，返回整数/指针；缺省实参按 0 填 |
+| `ffi_call_i32(fn [, a1..a6])` | int | 同上，但函数返回 C 的 32 位 `int`（正确符号扩展，负数可用） |
+| `ffi_to_cstr(s)` | int | 把 Cyan 字符串复制成 NUL 结尾的 C 缓冲（`malloc`，用完 `ffi_free`） |
+| `ffi_from_cstr(p)` | string | 把 C 字符串（`char *`）复制成 Cyan 字符串（NULL 返回空串） |
+| `ffi_free(p)` | int | 释放 `ffi_to_cstr` 分配的缓冲 |
 | `double_to_int(x)` | int | 浮点向零截断为整数 |
 | `puts(s)` | int | 打印字符串，不换行 |
 | `read_line()` | string | 从标准输入读一行（去掉行尾换行；EOF 返回空串并置 `eof()` 为 1） |

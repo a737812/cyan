@@ -112,6 +112,13 @@ const unsigned char cyanrt_argc[NAT_COUNT] = {
     /* 81 ERR_CLEAR    */ 0,
     /* 82 THROW        */ 1,
     /* 83 OBJ_COPY     */ 1,
+    /* 84 FFI_OPEN     */ 1,
+    /* 85 FFI_SYM      */ 2,
+    /* 86 FFI_CALL     */ 7,
+    /* 87 FFI_TO_CSTR  */ 1,
+    /* 88 FFI_FROM_CSTR*/ 1,
+    /* 89 FFI_FREE     */ 1,
+    /* 90 FFI_CALL_I32 */ 7,
 };
 
 void cyanrt_init(int argc, char **argv) {
@@ -839,6 +846,65 @@ static void rt_set_err(const char *msg) {
     g_err_text[n] = 0;
 }
 
+/* ---------------- FFI (dlopen / dlsym / generic call) ----------------
+ * Supported ABI: up to 6 integer/pointer arguments passed in the platform's
+ * general-purpose argument registers, returning an integer/pointer.  (No
+ * floating-point argument or return, no struct by value.) */
+int64_t rt_ffi_open(int64_t pathh) {
+    const char *path = pathh ? sdata(pathh) : 0;
+    if (path && !*path) path = 0;
+    dlerror();
+    void *h = dlopen(path, 2 | 0x100); /* RTLD_NOW | RTLD_GLOBAL */
+    if (!h) {
+        const char *e = dlerror();
+        rt_set_err(e && *e ? e : "dlopen failed");
+        return 0;
+    }
+    return (int64_t)(intptr_t)h;
+}
+int64_t rt_ffi_sym(int64_t h, int64_t nameh) {
+    if (!h) { rt_set_err("ffi_sym: null library handle"); return 0; }
+    dlerror();
+    void *p = dlsym((void *)(intptr_t)h, sdata(nameh));
+    if (!p) {
+        const char *e = dlerror();
+        rt_set_err(e && *e ? e : "dlsym failed");
+        return 0;
+    }
+    return (int64_t)(intptr_t)p;
+}
+int64_t rt_ffi_call(int64_t fn, int64_t a0, int64_t a1, int64_t a2,
+                    int64_t a3, int64_t a4, int64_t a5) {
+    if (!fn) { rt_set_err("ffi_call: null function pointer"); return 0; }
+    int64_t (*f)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t) =
+        (int64_t (*)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t))(intptr_t)fn;
+    return f(a0, a1, a2, a3, a4, a5);
+}
+int64_t rt_ffi_call_i32(int64_t fn, int64_t a0, int64_t a1, int64_t a2,
+                        int64_t a3, int64_t a4, int64_t a5) {
+    if (!fn) { rt_set_err("ffi_call_i32: null function pointer"); return 0; }
+    int32_t (*f)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t) =
+        (int32_t (*)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t))(intptr_t)fn;
+    return (int64_t)f(a0, a1, a2, a3, a4, a5);
+}
+int64_t rt_ffi_to_cstr(int64_t sh) {
+    const char *src = sdata(sh);
+    rt_size_t n = strlen(src);
+    char *p = (char *)malloc(n + 1);
+    if (!p) cyanrt_trap("out of memory");
+    memcpy(p, src, n + 1);
+    return (int64_t)(intptr_t)p;
+}
+int64_t rt_ffi_from_cstr(int64_t p) {
+    if (!p) return str_from_buf("", 0);
+    const char *str = (const char *)(intptr_t)p;
+    return str_from_buf(str, strlen(str));
+}
+int64_t rt_ffi_free(int64_t p) {
+    if (p) free((void *)(intptr_t)p);
+    return 0;
+}
+
 int64_t cyanrt_native(int idx, const int64_t *a, int argc) {
     (void)argc;
     switch (idx) {
@@ -966,6 +1032,13 @@ int64_t cyanrt_native(int idx, const int64_t *a, int argc) {
     case NAT_ERR_CLEAR: g_err_flag = 0; g_err_text[0] = 0; return 0;
     case NAT_THROW: rt_set_err(sdata(a[0])); return 0;
     case NAT_OBJ_COPY: return rt_obj_copy(a[0]);
+    case NAT_FFI_OPEN: return rt_ffi_open(a[0]);
+    case NAT_FFI_SYM: return rt_ffi_sym(a[0], a[1]);
+    case NAT_FFI_CALL: return rt_ffi_call(a[0], a[1], a[2], a[3], a[4], a[5], a[6]);
+    case NAT_FFI_TO_CSTR: return rt_ffi_to_cstr(a[0]);
+    case NAT_FFI_FROM_CSTR: return rt_ffi_from_cstr(a[0]);
+    case NAT_FFI_FREE: return rt_ffi_free(a[0]);
+    case NAT_FFI_CALL_I32: return rt_ffi_call_i32(a[0], a[1], a[2], a[3], a[4], a[5], a[6]);
     case NAT_FILE_APPEND: {
         const char *path = sdata(a[0]);
         FILE *f = fopen(path, "ab");

@@ -715,6 +715,12 @@ static const Builtin builtins[] = {
     { "err_get",    NAT_ERR_GET,    0, TY_INT,  {0} },
     { "err_msg",    NAT_ERR_MSG,    0, TY_STR,  {0} },
     { "err_clear",  NAT_ERR_CLEAR,  0, TY_INT,  {0} },
+    { "ffi_open",   NAT_FFI_OPEN,   1, TY_INT,  {TY_STR} },
+    { "ffi_sym",    NAT_FFI_SYM,    2, TY_INT,  {TY_INT, TY_STR} },
+    { "ffi_to_cstr",NAT_FFI_TO_CSTR,1, TY_INT,  {TY_STR} },
+    { "ffi_from_cstr",NAT_FFI_FROM_CSTR,1,TY_STR,{TY_INT} },
+    { "ffi_free",   NAT_FFI_FREE,   1, TY_INT,  {TY_INT} },
+    { "ffi_err",    NAT_ERR_MSG,    0, TY_STR,  {0} },
     { NULL, 0, 0, 0, {0} }
 };
 
@@ -985,6 +991,26 @@ static int parse_primary(int *t) {
                 emit1(OP_CALLN); emit32(NAT_STR_APPEND);
                 if (lv[0]) { emit1(OP_DUP); var_store(lv); }
                 *t = TY_STR; return 0;
+            }
+            if (strcmp(name, "ffi_call") == 0 || strcmp(name, "ffi_call_i32") == 0) {
+                int is32 = strcmp(name, "ffi_call_i32") == 0;
+                /* ffi_call(fn [, a1 ... a6]) -> int; missing args are 0 */
+                int ft;
+                if (parse_expr(&ft) < 0) return -1;
+                if (ft != TY_INT) die(line, "ffi_call expects a function pointer (int), got %s", tyname(ft));
+                int na = 0;
+                while (is_p(",")) {
+                    next();
+                    int at;
+                    if (parse_expr(&at) < 0) return -1;
+                    if (at != TY_INT) die(line, "ffi_call arguments must be int/pointer (got %s)", tyname(at));
+                    na++;
+                }
+                expect(")");
+                if (na > 6) die(line, "ffi_call supports at most 6 arguments");
+                for (int i = na; i < 6; i++) { emit1(OP_PUSH); emit32(0); }
+                emit1(OP_CALLN); emit32((uint32_t)(is32 ? NAT_FFI_CALL_I32 : NAT_FFI_CALL));
+                *t = TY_INT; return 0;
             }
             const Builtin *b = NULL;
             for (int i = 0; builtins[i].name; i++) if (strcmp(builtins[i].name, name) == 0) { b = &builtins[i]; break; }

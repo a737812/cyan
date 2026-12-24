@@ -58,6 +58,9 @@ extern int rmdir(const char *);
 extern char *getcwd(char *, rt_size_t);
 extern char *getenv(const char *);
 extern int rand(void);
+extern void *dlopen(const char *, int);
+extern void *dlsym(void *, const char *);
+extern char *dlerror(void);
 extern void srand(unsigned int);
 
 #define RT_SEEK_END 2

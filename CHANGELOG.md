@@ -1,5 +1,21 @@
 # Changelog
 
+## v2.2.0
+
+FFI（C ABI 动态调用）——"能写软件"档第五步。
+
+### 语言 / 内建
+- `ffi_open(path)` → dlopen 句柄（`""` 打开主程序/全局符号；失败返回 0 并设 pending error）；`ffi_sym(handle, name)` → 符号地址；失败同样设 error，可用 `ffi_err()` 或 `try/catch`。
+- `ffi_call(fn [, a1 .. a6])` → 调用 C 函数（最多 6 个整数/指针实参，返回整数/指针；缺省实参补 0）。
+- `ffi_call_i32(fn [, a1 .. a6])` → 同上但函数返回 32 位 `int` 并符号扩展（`strcmp` 等返回负数的函数必须用它：直接用 `ffi_call` 会把 eax 零扩展成无符号大数）。
+- `ffi_to_cstr(s)` / `ffi_from_cstr(p)` / `ffi_free(p)`：C 字符串（`char *`）与 Cyan `string` 互转（复制，`malloc` 分配需 `ffi_free`）。
+- 限制：不支持浮点实参/返回值、按值结构体、可变参数函数。
+
+### 运行时 / 字节码（CYB v8）
+- 不新增指令；`NAT_COUNT` 84 → 91：`ffi_open(84) ffi_sym(85) ffi_call(86) ffi_to_cstr(87) ffi_from_cstr(88) ffi_free(89) ffi_call_i32(90)`。`CYB_VERSION` 升至 8。
+- `include/cyan_libc.h` 增加 `dlopen/dlsym/dlerror` 声明（glibc ≥ 2.34、musl 自带，无需 `-ldl`）。
+- 测试：新增 `tests/cases/ffi.cy`（三后端比对：`dlopen(NULL)` 取 `strlen/abs/strcmp/getenv` 并校验错误路径；78 → 79 项）。
+
 ## v2.1.0
 
 豆包复验 P0/P1 修复。

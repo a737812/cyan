@@ -1,4 +1,4 @@
-# Cyan 字节码规范（CYB v7）
+# Cyan 字节码规范（CYB v8）
 
 Cyan 程序以 `.cyb` 文件分发，由 `cyanvm`（解释器 / JIT）执行，或由 `cyanaot` 翻译为原生可执行文件。
 本文档描述文件格式、指令集与运行时 ABI —— 它们共同构成 `1.0` 版的稳定接口。
@@ -200,8 +200,15 @@ Cyan 程序以 `.cyb` 文件分发，由 `cyanvm`（解释器 / JIT）执行，�
 | 81 | `err_clear` | 0 | 0 |
 | 82 | `throw` | 1 | 0（设置 pending error） |
 | 83 | `obj_copy` | 1 | struct（分配新对象并复制所有字段槽，编译器用于结构体初始化/赋值） |
+| 84 | `ffi_open` | 1 | int（dlopen 句柄，0=失败并置 error） |
+| 85 | `ffi_sym` | 2 | int（dlsym 地址，0=失败并置 error） |
+| 86 | `ffi_call` | 7 | int（fn, a0..a5 六个整数/指针参数） |
+| 87 | `ffi_to_cstr` | 1 | int（malloc 的 char*） |
+| 88 | `ffi_from_cstr` | 1 | string |
+| 89 | `ffi_free` | 1 | 0 |
+| 90 | `ffi_call_i32` | 7 | int（函数返回 32 位 int，符号扩展） |
 
-参数个数由 `cyanrt_argc[84]`（`NAT_COUNT`）给出，解释器、JIT 与 AOT 读取同一张表。
+参数个数由 `cyanrt_argc[91]`（`NAT_COUNT`）给出，解释器、JIT 与 AOT 读取同一张表。
 调用约定：参数在栈上按从左到右排列（最左参数在栈较低处），返回值由运行时压栈。
 
 ## 5. 函数调用约定
@@ -221,7 +228,7 @@ Cyan 程序以 `.cyb` 文件分发，由 `cyanvm`（解释器 / JIT）执行，�
 
 ## 6. 版本与兼容性
 
-- 魔数 `CYAN` + 版本 7 的文件由 2.1 及之后所有工具互认（v2 增加行号表，v3 增加结构体/指针指令，v4–v7 均不新增指令，分别把原生辅助表扩到 64（浮点）/79（list）/83（可恢复错误）/84（struct 复制）项）；
+- 魔数 `CYAN` + 版本 8 的文件由 2.2 及之后所有工具互认（v2 增加行号表，v3 增加结构体/指针指令，v4–v8 均不新增指令，分别把原生辅助表扩到 64（浮点）/79（list）/83（可恢复错误）/84（struct 复制）/91（FFI）项）；
   旧版本文件会被以 `unsupported version N` 拒绝。
 - 新增指令或改变原生函数编号需要提升版本号。
 - 前身 AetherRT 的 `AEBC` 字节码与本规范不兼容（加载器会明确拒绝）。
