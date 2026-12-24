@@ -1,5 +1,19 @@
 # Changelog
 
+## v2.4.0
+
+命名空间 `namespace`（豆包清单最后一个"硬缺口"）。
+
+### 语言
+- 新关键字 **`namespace`** 与新记号 **`::`**：顶层 `namespace Name { ... }` 块，块内函数、结构体、全局变量名自动加上 `Name::` 前缀；不同命名空间的同名 `helper` / 同名 `Point` 可共存；同名 namespace 块可合并。
+- 引用 `Name::name`：函数调用、全局常量读取、`&x`、结构体类型（`liba::Point p;`、`liba::Point mk()` 参数/返回类型）。词法新增 `::`，`parse_type` / `parse_primary` / `stmt_starts_struct_decl` 支持限定名。
+- 块内自动解析：`find_struct` / `func_idx` / `find_global` 在当前命名空间活动时先查 `Name::name`，再回退全局名；局部变量始终优先遮蔽。嵌套命名空间报错 `nested namespaces are not supported`。
+- 限制：不支持嵌套 namespace；不支持对限定全局变量直接赋值（需在命名空间内提供 setter）；`main` 须在全局。
+
+### 字节码
+- 不新增指令也不扩原生表（名字在编译期消解为 `ns::name` 平铺进函数/全局表），`CYB_VERSION` 仍为 10。
+- 测试：新增 `tests/cases/namespace.cy`（两个命名空间同名 `helper`、常量、结构体、内部互调与全局同名函数对照，三后端比对）与错误用例 `ns_nested`（81 → 83 项）。
+
 ## v2.3.1
 
 豆包 v2.2 复验三条问题中两条错误处理语义修复（第三条性能为测量噪声，见下）。

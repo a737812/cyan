@@ -7,7 +7,7 @@ Cyan 是静态类型、面向过程的编译型语言：源码（`.cy`）由 `cy
 ## 1. 词法
 
 - 标识符：`[A-Za-z_][A-Za-z0-9_]*`
-- 关键字：`int string strings void bool const if else while for do switch case default return break continue true false double struct list`
+- 关键字：`int string strings void bool const if else while for do switch case default return break continue true false double struct list try catch namespace`
 - 整数字面量：十进制、十六进制 `0x1F`（大小写均可）；表示范围为完整 64 位整数
   （十进制最大 `9223372036854775807`，十六进制最多 16 位并按 64 位补码解释，如 `0xFFFFFFFFFFFFFFFF` = `-1`）
 - 字符字面量：`'A'`、`'\n'`、`'\t'`、`'\r'`、`'\0'`、`'\\'`、`'\''`、`'\"'`、`'\xHH'`（值为字符码，即 `int`）
@@ -187,6 +187,32 @@ int total(string names[], int n) { /* string a[] 形参是 strings 数组 */ }
 - 必须定义 `main`；程序的返回值是 `main` 的低 8 位。
 - 数组形参：`int a[]` / `int a[N]`（数组句柄，`a[i]` 为 `int`）、`string a[]`（`strings` 数组，`a[i]` 为 `string`）；
   也支持 C 风格空参数表 `f(void)`。
+
+## 7.1 命名空间 `namespace`
+
+```c
+namespace liba {
+    int helper(int x) { return x + 1; }
+    const int K = 10;
+    struct Point { int x; int y; };
+    int g;
+    int bump() { g++; return g; }
+}
+namespace libb {
+    int helper(int x) { return x * 10; }
+}
+int main() {
+    print(liba::helper(5));   // 6
+    print(libb::helper(5));   // 50
+    print(liba::K);           // 10
+    liba::Point p;            // 限定结构体类型
+    print(liba::bump());
+}
+```
+- 顶层 `namespace Name { ... }` 内可放函数、结构体、全局变量（常量/普通）；它们的内部名字自动变为 `Name::name`，因此不同命名空间里的同名 `helper`、同名 `Point` 可以共存；同名的多个 `namespace Name { ... }` 块会合并到同一命名空间。
+- 引用：`Name::name`（函数调用、全局常量读取、结构体类型、`&obj` 等）。同一命名空间块内，**未限定名优先解析为本命名空间成员**（结构体、函数、全局变量查找都会回退到当前命名空间），找不到时再按全局名查找；局部变量始终遮蔽同名成员。
+- `struct` 名在命名空间内定义后，全局作用域必须用 `Name::Struct`；在块内可直接写 `Struct`。
+- 限制：不支持嵌套 `namespace`；不支持直接对限定全局变量赋值（如 `liba::g = 5`），请在命名空间内提供 setter/bump 函数；`main` 不能放在命名空间里。
 
 ## 8. 内建函数
 

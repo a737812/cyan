@@ -15,7 +15,7 @@ static Tok *toks; static int ntok, tpos;
 
 static const char *keywords[] = { "int", "string", "void", "if", "else", "while", "for",
     "return", "break", "continue", "do", "switch", "case", "default",
-    "bool", "const", "strings", "true", "false", "struct", "double", "list", "try", "catch", NULL };
+    "bool", "const", "strings", "true", "false", "struct", "double", "list", "try", "catch", "namespace", NULL };
 
 static const char *g_srcname = "<input>";
 typedef struct { const char *file; int lineno; } LineMap;
@@ -499,7 +499,8 @@ static void tokenize(const char *src) {
              (c == '+' && src[i + 1] == '=') || (c == '-' && src[i + 1] == '=') ||
              (c == '*' && src[i + 1] == '=') || (c == '/' && src[i + 1] == '=') ||
              (c == '%' && src[i + 1] == '=') || (c == '&' && src[i + 1] == '=') ||
-             (c == '|' && src[i + 1] == '=') || (c == '^' && src[i + 1] == '='))) {
+             (c == '|' && src[i + 1] == '=') || (c == '^' && src[i + 1] == '=') ||
+             (c == ':' && src[i + 1] == ':'))) {
             char two[3] = { c, src[i + 1], 0 };
             add_tok(TK_PUNCT, two, 2, 0, line);
             i += 2; continue;
@@ -547,8 +548,25 @@ typedef struct {
 } StructDef;
 static StructDef g_structs[MAX_STRUCTS];
 static int g_nstructs = 0;
+static int g_ns_active = 0;
+static char g_ns_name[64];
+/* Prefix a top-level definition name with the current namespace. */
+static void ns_prefix_def(char *name, int sz, int line) {
+    if (!g_ns_active) return;
+    if (strlen(name) + strlen(g_ns_name) + 2 >= (size_t)sz)
+        die(line, "qualified name '%s::%s' is too long", g_ns_name, name);
+    char tmp[128];
+    snprintf(tmp, sizeof(tmp), "%.63s::%.63s", g_ns_name, name);
+    snprintf(name, (size_t)sz, "%.*s", sz - 1, tmp);
+}
 static int find_struct(const char *nm) {
-    for (int i = 0; i < g_nstructs; i++) if (strcmp(g_structs[i].name, nm) == 0) return i;
+    int i;
+    if (g_ns_active && !strstr(nm, "::")) {
+        char q[140];
+        snprintf(q, sizeof(q), "%s::%s", g_ns_name, nm);
+        for (i = 0; i < g_nstructs; i++) if (strcmp(g_structs[i].name, q) == 0) return i;
+    }
+    for (i = 0; i < g_nstructs; i++) if (strcmp(g_structs[i].name, nm) == 0) return i;
     return -1;
 }
 static int find_field(const StructDef *sd, const char *nm) {
@@ -556,8 +574,15 @@ static int find_field(const StructDef *sd, const char *nm) {
     return -1;
 }
 static int stmt_starts_struct_decl(void) {
-    if (cur()->kind != TK_IDENT || find_struct(cur()->text) < 0) return 0;
-    Tok *p1 = peek(1);
+    if (cur()->kind != TK_IDENT) return 0;
+    int k = 1;
+    if (peek(1)->kind == TK_PUNCT && strcmp(peek(1)->text, "::") == 0 && peek(2)->kind == TK_IDENT) {
+        char qn[140];
+        snprintf(qn, sizeof(qn), "%.63s::%.63s", cur()->text, peek(2)->text);
+        if (find_struct(qn) < 0) return 0;
+        k = 3;
+    } else if (find_struct(cur()->text) < 0) return 0;
+    Tok *p1 = peek(k);
     if (p1->kind == TK_IDENT) return 1;
     if (p1->kind == TK_PUNCT && strcmp(p1->text, "*") == 0) return 1;
     return 0;
@@ -631,11 +656,18 @@ static uint32_t const_idx(const char *s) {
 }
 
 static int func_idx(const char *name) {
-    for (int i = 0; i < nfunc; i++) if (strcmp(funcs[i].name, name) == 0) return i;
+    int i;
+    char q[140];
+    int qualify = (g_ns_active && !strstr(name, "::"));
+    if (qualify) {
+        snprintf(q, sizeof(q), "%s::%s", g_ns_name, name);
+        for (i = 0; i < nfunc; i++) if (strcmp(funcs[i].name, q) == 0) return i;
+    }
+    for (i = 0; i < nfunc; i++) if (strcmp(funcs[i].name, name) == 0) return i;
     if (nfunc >= 4096) die(cur()->line, "too many functions");
     funcs = (Func *)realloc(funcs, sizeof(Func) * (size_t)(nfunc + 1));
     memset(&funcs[nfunc], 0, sizeof(Func));
-    snprintf(funcs[nfunc].name, sizeof(funcs[nfunc].name), "%s", name);
+    snprintf(funcs[nfunc].name, sizeof(funcs[nfunc].name), "%.63s", qualify ? q : name);
     funcs[nfunc].nparams = 0;
     return nfunc++;
 }
@@ -752,7 +784,13 @@ static int find_local(const char *name) {
     return -1;
 }
 static int find_global(const char *name) {
-    for (int i = 0; i < nglob; i++) if (strcmp(globals[i].name, name) == 0) return i;
+    int i;
+    if (g_ns_active && !strstr(name, "::")) {
+        char q[140];
+        snprintf(q, sizeof(q), "%s::%s", g_ns_name, name);
+        for (i = 0; i < nglob; i++) if (strcmp(globals[i].name, q) == 0) return i;
+    }
+    for (i = 0; i < nglob; i++) if (strcmp(globals[i].name, name) == 0) return i;
     return -1;
 }
 static int add_local(const char *name, int ty, int line) {
@@ -975,6 +1013,15 @@ static int parse_primary(int *t) {
         char name[64]; int line = tk->line;
         strncpy(name, tk->text, 63); name[63] = 0;
         next();
+        if (is_p("::")) {
+            next();
+            if (cur()->kind != TK_IDENT) die(line, "expected identifier after '::'");
+            size_t nl = strlen(name), tl = strlen(cur()->text);
+            if (nl + tl + 2 >= 64) die(line, "qualified name too long");
+            memcpy(name + nl, "::", 2);
+            memcpy(name + nl + 2, cur()->text, tl + 1);
+            next();
+        }
         if (is_p("(")) { /* call */
             next();
             if (strcmp(name, "print") == 0) {
@@ -1379,8 +1426,17 @@ static int parse_type(void) {
     else if (is_kw("list")) { next(); t = TY_LIST; }
     else if (is_kw("void")) { next(); t = TY_VOID; }
     else if (cur()->kind == TK_IDENT) {
-        int si = find_struct(cur()->text);
-        if (si >= 0) { next(); t = TY_STRUCT_BASE + si; }
+        if (peek(1)->kind == TK_PUNCT && strcmp(peek(1)->text, "::") == 0 && peek(2)->kind == TK_IDENT) {
+            char qn[140];
+            snprintf(qn, sizeof(qn), "%.63s::%.63s", cur()->text, peek(2)->text);
+            int si = find_struct(qn);
+            if (si < 0) die(cur()->line, "unknown struct '%s'", qn);
+            next(); next(); next();
+            t = TY_STRUCT_BASE + si;
+        } else {
+            int si = find_struct(cur()->text);
+            if (si >= 0) { next(); t = TY_STRUCT_BASE + si; }
+        }
     }
     if (!t) die(cur()->line, "expected type but got '%s'", cur()->text);
     while (is_p("*")) { next(); t = ptr_to(t); }
@@ -1395,6 +1451,7 @@ static void parse_struct_def(void) {
     char name[64];
     snprintf(name, sizeof(name), "%.63s", cur()->text);
     next();
+    ns_prefix_def(name, sizeof(name), line);
     if (find_struct(name) >= 0) die(line, "duplicate struct '%s'", name);
     if (g_nstructs >= MAX_STRUCTS) die(line, "too many structs (max %d)", MAX_STRUCTS);
     expect("{");
@@ -2287,6 +2344,7 @@ static void parse_function(int rettype) {
     char name[64];
     strncpy(name, cur()->text, 63); name[63] = 0;
     next();
+    ns_prefix_def(name, sizeof(name), line);
     int fi = func_idx(name);
     if (funcs[fi].defined) die(line, "duplicate function '%s'", name);
     expect("(");
@@ -2354,6 +2412,7 @@ static void parse_global(int ty) {
     strncpy(name, cur()->text, 63); name[63] = 0;
     next();
     if (is_p("(")) die(line, "global variable cannot be a function");
+    ns_prefix_def(name, sizeof(name), line);
     if (find_global(name) >= 0) die(line, "redefinition of global variable '%s'", name);
     if (is_p("[")) {
         /* global array: int wmem[4096]; or string names[8]; */
@@ -2449,6 +2508,37 @@ static void parse_global(int ty) {
     expect(";");
 }
 
+/* namespace Name { ... }: top-level declarations inside get the "Name::" prefix.
+ * References inside the block resolve unqualified names against the namespace
+ * first (struct/function/global lookups fall back to the current namespace). */
+static void parse_namespace(void) {
+    int line = cur()->line;
+    next(); /* namespace */
+    if (cur()->kind != TK_IDENT) die(line, "expected namespace name");
+    char nm[64];
+    snprintf(nm, sizeof(nm), "%.63s", cur()->text);
+    next();
+    if (g_ns_active) die(line, "nested namespaces are not supported");
+    expect("{");
+    snprintf(g_ns_name, sizeof(g_ns_name), "%s", nm);
+    g_ns_active = 1;
+    while (!is_p("}")) {
+        if (cur()->kind == TK_EOF) die(line, "unterminated namespace '%s'", nm);
+        if (is_kw("namespace")) die(cur()->line, "nested namespaces are not supported");
+        if (is_kw("struct")) { parse_struct_def(); continue; }
+        int ty = parse_type();
+        if (peek(1)->kind == TK_PUNCT && strcmp(peek(1)->text, "(") == 0) {
+            parse_function(ty);
+        } else {
+            if (ty == TY_VOID) die(cur()->line, "global variable cannot be void");
+            parse_global(ty);
+        }
+    }
+    expect("}");
+    g_ns_active = 0;
+    g_ns_name[0] = 0;
+}
+
 static void build_init_function(void) {
     /* append __init__: run global initializers then call main */
     int fi = nfunc;
@@ -2541,6 +2631,7 @@ int main(int argc, char **argv) {
 
     while (cur()->kind != TK_EOF) {
         if (is_kw("struct")) { parse_struct_def(); continue; }
+        if (is_kw("namespace")) { parse_namespace(); continue; }
         int ty = parse_type();
         if (peek(1)->kind == TK_PUNCT && strcmp(peek(1)->text, "(") == 0) {
             parse_function(ty);
