@@ -1,5 +1,20 @@
 # Changelog
 
+## v2.3.1
+
+豆包 v2.2 复验三条问题中两条错误处理语义修复（第三条性能为测量噪声，见下）。
+
+### 修复
+- **P1：未捕获的 `throw` 静默 exit 0** → 现在 `main` 返回后若仍有 pending error，运行时向 stderr 打印 `cyan: uncaught error: <msg>` 并以退出码 **1** 结束（VM/JIT/AOT 一致）。实现：新增原生 `err_die(99)`，编译器在 `__init__` 调 `main` 之后发射。
+- **P2：`throw` 不中断当前函数** → `throw(msg)` 现在立即中止当前函数：在 try 体内直接跳到 catch（跳过当前语句剩余部分，`print(fail(5))` 不再先打印 0）；不在 try 体内则立即 `return`（按返回类型给零值/空串），`if (bad) throw("x"); return parse(s);` 不会再执行 `parse(s)`。另外 try 体内每次用户函数调用/内建调用返回后也插入一次 `err_get()` 检查（仅在 try 体内，普通代码零开销）。
+- 测试：`try_catch.cy` 更新（新增 `early()` 中止验证、错误码风格改由失败 I/O 触发）；新增 `tests/traps/uncaught_throw.cy`（期望退出码 1 + stderr `uncaught error: boom`；`run_tests.sh` 支持每个 trap 用例可选的 `.rc` 文件指定期望退出码）。80 → 81 项。
+
+### 字节码（CYB v10）
+- 不新增指令；`NAT_COUNT` 99 → 100，新增 `err_die(99)`。`CYB_VERSION` 升至 10。
+
+### 关于性能
+- 本地复测 `benchmarks/run.sh`：fib(32) 解释 0.159s / JIT 0.025s / AOT 0.0105s，loop 0.532/0.096/0.016，array 0.273/0.045/0.0074 —— 与 `benchmarks/RESULTS.md`（v1.2.0 口径）一致，沙盒内未见 AOT 退化；启动时间差异（1.9→2.7ms）未在本仓库复现为稳定信号（进程启动受页缓存/二进制大小影响）。本版未做启动优化，若后续复测仍稳定复现会专门处理。
+
 ## v2.3.0
 
 跨平台 GUI 适配（"能写软件"档第六步）：最小即时模式单窗口 API。

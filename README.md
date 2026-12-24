@@ -30,7 +30,7 @@ Hello, Cyan!
 - **结构体数组与 `list` 字段**：`P arr[4];` 元素自动构造、`arr[i].f` 读写；结构体 `list` 字段自动初始化空表；`P b = a;` 赋值按值复制（不再是别名）
 - **图形界面 `gui_*`**：`gui_open/clear/rect/text/flush/poll/close/alert` 单窗口即时模式 API（Linux X11、Windows GDI、macOS alert），运行时动态绑定无需系统头文件，无显示时安全返回 0
 - **FFI（C ABI 动态调用）**：`ffi_open`/`ffi_sym`/`ffi_call`/`ffi_call_i32`/`ffi_to_cstr`/`ffi_from_cstr`/`ffi_free`/`ffi_err` —— dlopen 任意共享库，最多 6 个整数/指针实参的 C 函数调用；失败走可恢复错误
-- **可恢复错误处理**：`try { ... } catch (e) { ... }` + `throw(msg)`；失败的 I/O 调置 pending error，编译器在 try 体内每条语句后插检查跳 catch；`err_get()/err_msg()/err_clear()` 可手动检查；fatal trap（除零/越界/空指针）仍终止程序
+- **可恢复错误处理**：`try { ... } catch (e) { ... }` + `throw(msg)`（立即中止当前函数）；未捕获错误以退出码 1 结束并输出 `cyan: uncaught error: …`；失败的 I/O 调置 pending error，编译器在 try 体内每条语句后插检查跳 catch；`err_get()/err_msg()/err_clear()` 可手动检查；fatal trap（除零/越界/空指针）仍终止程序
 - **动态数组 `list`**：可增长列表（`list_push/pop/get/set/insert/remove/len/contains/sort/reverse/clear/join/clone`），句柄扩容后稳定，元素受 GC 追踪，可作为全局/函数参数/返回值/结构体字段
 - **浮点 `double`**：64 位 IEEE 双精度（字面量 `1.5`/`1e3`、`+ - * /`、比较、`print_double`/`to_double`/`double_to_int`、可作为结构体字段、函数参数/返回值、全局变量与指针所指类型；不新增字节码指令，三后端共享原生辅助实现）
 - **结构体与指针**：`struct Name { int x; string tag; ... };`（扁平结构体，自动清零构造，按句柄传参/返回）、

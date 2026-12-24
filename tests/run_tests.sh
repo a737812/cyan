@@ -114,8 +114,10 @@ for src in "$ROOT"/tests/traps/*.cy; do
         continue
     fi
     t_ok=1
+    want_rc=70
+    [ -f "$ROOT/tests/traps/$name.rc" ] && want_rc="$(cat "$ROOT/tests/traps/$name.rc")"
     check_trap() { # $1=label $2=stdout file $3=stderr file $4=rc
-        if [ "$4" != 70 ]; then bad "traps/$name [$1]: exit code $4 (expected 70)"; t_ok=0; return; fi
+        if [ "$4" != "$want_rc" ]; then bad "traps/$name [$1]: exit code $4 (expected $want_rc)"; t_ok=0; return; fi
         if ! grep -qF -- "$pat" "$3"; then bad "traps/$name [$1]: stderr missing '$pat': $(cat "$3")"; t_ok=0; return; fi
         if [ -s "$2" ]; then bad "traps/$name [$1]: unexpected stdout: $(cat "$2")"; t_ok=0; fi
     }

@@ -107,7 +107,8 @@ enum {
     NAT_GUI_TEXT = 96,    /* gui_text(x, y, str, color)  -> 0 */
     NAT_GUI_FLUSH = 97,   /* gui_flush()              -> 0 */
     NAT_GUI_ALERT = 98,   /* gui_alert(title, msg)    -> int (1 ok / 0 unsupported) */
-    NAT_COUNT = 99
+    NAT_ERR_DIE = 99,     /* err_die(): if a pending error remains at exit, print it and exit(1) */
+    NAT_COUNT = 100
 };
 
 /* Arity of each native, indexed by NAT_*. */

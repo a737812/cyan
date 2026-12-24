@@ -577,6 +577,11 @@ static Func *g_out = NULL;              /* where emit goes */
 static Global *globals; static int nglob;
 static Local locals[256]; static int nlocals;
 static int saw_main = -1;
+#define TRY_MAX_JUMPS 512
+static int g_try_cur = 0;
+static uint32_t g_try_jmps[16][TRY_MAX_JUMPS];
+static int g_try_nj[16];
+
 static int g_cur_ret = TY_INT;   /* return type of the function being parsed */
 
 static Func *out(void) { return g_out; }
@@ -837,6 +842,15 @@ static int hidden_slot(const char *tag, int td) {
 static int g_tmpdepth = 0;
 
 /* ---------------- expression codegen ---------------- */
+/* Inside a try body: jump to the catch handler right after a call returns
+ * with a pending error (so e.g. `print(fail(5))` does not print). */
+static void emit_try_err_check(void) {
+    if (g_try_cur <= 0) return;
+    emit1(OP_CALLN); emit32((uint32_t)NAT_ERR_GET);
+    uint32_t j = emit_jmp(OP_JNZ);
+    if (g_try_nj[g_try_cur - 1] < TRY_MAX_JUMPS) g_try_jmps[g_try_cur - 1][g_try_nj[g_try_cur - 1]++] = j;
+}
+
 /* Parses any trailing `.field` / `->field` accesses and `list` subscripts
  * starting from a value of type *t already on the stack. */
 static int parse_postfix_fields(int *t, const char *name, int line) {
@@ -1000,6 +1014,33 @@ static int parse_primary(int *t) {
                 if (lv[0]) { emit1(OP_DUP); var_store(lv); }
                 *t = TY_STR; return 0;
             }
+            if (strcmp(name, "throw") == 0) {
+                /* throw(msg) sets the pending error and aborts the current
+                 * function right away (jumps to the enclosing try's catch if
+                 * there is one, otherwise returns early). */
+                int at;
+                if (parse_expr(&at) < 0) return -1;
+                if (at != TY_STR) die(line, "throw expects a string message (got %s)", tyname(at));
+                expect(")");
+                emit1(OP_CALLN); emit32((uint32_t)NAT_THROW);
+                emit1(OP_POP);
+                emit1(OP_CALLN); emit32((uint32_t)NAT_ERR_GET);
+                if (g_try_cur > 0) {
+                    uint32_t j = emit_jmp(OP_JNZ);
+                    if (g_try_nj[g_try_cur - 1] < TRY_MAX_JUMPS) g_try_jmps[g_try_cur - 1][g_try_nj[g_try_cur - 1]++] = j;
+                } else {
+                    uint32_t jskip = emit_jmp(OP_JZ);
+                    if (g_cur_ret == TY_STR || g_cur_ret == TY_SARR) {
+                        emit1(OP_PUSHS); emit32((uint32_t)const_idx(""));
+                    } else {
+                        emit_push_i64(0);
+                    }
+                    emit1(OP_RET);
+                    patch_here(jskip);
+                }
+                emit1(OP_PUSH); emit32(0);
+                *t = TY_INT; return 0;
+            }
             if (strcmp(name, "ffi_call") == 0 || strcmp(name, "ffi_call_i32") == 0) {
                 int is32 = strcmp(name, "ffi_call_i32") == 0;
                 /* ffi_call(fn [, a1 ... a6]) -> int; missing args are 0 */
@@ -1036,6 +1077,7 @@ static int parse_primary(int *t) {
                 }
                 expect(")");
                 emit1(OP_CALLN); emit32((uint32_t)b->native);
+                emit_try_err_check();
                 *t = b->ret; return 0;
             }
             int fi = func_idx(name);
@@ -1065,6 +1107,7 @@ static int parse_primary(int *t) {
                 }
             }
             emit1(OP_CALL); emit32((uint32_t)fi);
+            emit_try_err_check();
             *t = funcs[fi].rettype ? funcs[fi].rettype : TY_INT;
             return 0;
         }
@@ -1910,11 +1953,6 @@ static void mark_line(int line) {
     f->nlines++;
 }
 
-#define TRY_MAX_JUMPS 512
-static int g_try_cur = 0;
-static uint32_t g_try_jmps[16][TRY_MAX_JUMPS];
-static int g_try_nj[16];
-
 /* try { ... } catch (e) { ... }
  * Recoverable errors (throw(msg) and failing I/O builtins) set a pending error
  * instead of aborting.  Every statement compiled inside a try body is followed
@@ -2438,7 +2476,10 @@ static void build_init_function(void) {
         }
         emit1(OP_GSTORE); emit32((uint32_t)g->gidx);
     }
-    if (saw_main >= 0) { emit1(OP_CALL); emit32((uint32_t)saw_main); }
+    if (saw_main >= 0) {
+        emit1(OP_CALL); emit32((uint32_t)saw_main);
+        emit1(OP_CALLN); emit32((uint32_t)NAT_ERR_DIE); /* uncaught pending error -> exit 1 */
+    }
     emit1(OP_RET);
     g_out = NULL;
     funcs[fi].nlocals = 0;

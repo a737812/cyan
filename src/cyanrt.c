@@ -127,6 +127,7 @@ const unsigned char cyanrt_argc[NAT_COUNT] = {
     /* 96 GUI_TEXT     */ 4,
     /* 97 GUI_FLUSH    */ 0,
     /* 98 GUI_ALERT    */ 2,
+    /* 99 ERR_DIE      */ 0,
 };
 
 void cyanrt_init(int argc, char **argv) {
@@ -1242,6 +1243,17 @@ int64_t rt_gui_text(int64_t x, int64_t y, int64_t sh, int64_t color) {
     return 0;
 #endif
 }
+/* Uncaught-error exit: called by the compiler after main() returns.  If a
+ * pending error (throw / failing I/O builtin) is still set, report it on
+ * stderr and exit with status 1 instead of silently exiting 0. */
+int64_t rt_err_die(void) {
+    if (g_err_flag) {
+        fflush(stdout);
+        fprintf(stderr, "cyan: uncaught error: %s\n", g_err_text);
+        exit(1);
+    }
+    return 0;
+}
 int64_t rt_gui_alert(int64_t titleh, int64_t msgh) {
     const char *title = sdata(titleh);
     const char *msg = sdata(msgh);
@@ -1410,6 +1422,7 @@ int64_t cyanrt_native(int idx, const int64_t *a, int argc) {
     case NAT_GUI_TEXT: return rt_gui_text(a[0], a[1], a[2], a[3]);
     case NAT_GUI_FLUSH: return rt_gui_flush();
     case NAT_GUI_ALERT: return rt_gui_alert(a[0], a[1]);
+    case NAT_ERR_DIE: return rt_err_die();
     case NAT_FILE_APPEND: {
         const char *path = sdata(a[0]);
         FILE *f = fopen(path, "ab");

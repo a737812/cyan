@@ -5,7 +5,7 @@
 
 #include <stdint.h>
 
-#define CYAN_VERSION "2.3.0"
+#define CYAN_VERSION "2.3.1"
 
 /* Maximum nesting depth accepted by the compiler for a single expression
  * (parentheses, ternary branches, unary operators). Keeps cyanc's recursive
@@ -19,7 +19,7 @@
 #define CYAN_STACK_CAP 65536
 
 #define CYB_MAGIC "CYAN"
-#define CYB_VERSION 9
+#define CYB_VERSION 10
 
 enum {
     OP_NOP    = 0x00,

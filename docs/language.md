@@ -119,12 +119,13 @@ try {
     print("failed: " + e);
 }
 ```
-- **可恢复错误**与 fatal trap 分开：`throw(msg)` 以及失败的 I/O 内建（`file_read` / `file_write` / `file_append` / `make_dir` / `remove_file` / `remove_dir`，失败时设置错误并各自返回 `""`/`0`）会设置一个 pending error（`err_get()` 为 1，`err_msg()` 为消息字符串），程序继续执行。
-- `try { ... } catch (e) { ... }`：try 体内**每条语句执行后**都由编译器插入 `err_get()` 检查，若有 pending error 立即跳到 catch；`e` 收到 `err_msg()` 的字符串，随后错误被清除（`err_clear()`）。try 块入口会先清除之前遗留的错误状态。
+- **可恢复错误**与 fatal trap 分开：`throw(msg)` 以及失败的 I/O 内建（`file_read` / `file_write` / `file_append` / `make_dir` / `remove_file` / `remove_dir`，失败时设置错误并各自返回 `""`/`0`）会设置一个 pending error（`err_get()` 为 1，`err_msg()` 为消息字符串）。
+- **`throw(msg)` 立即中止当前函数**：在 try 体内直接跳到 catch（跳过当前语句剩余部分）；不在 try 体内则立即从当前函数返回（返回值类型的零值/空串），所以 `if (bad) throw("x"); return parse(s);` 不会执行 `parse(s)`。被调函数 throw 后，调用方在下一次检查点（try 体内：紧跟在函数调用/内建调用返回之后；以及每条语句之后）跳到 catch。
+- `try { ... } catch (e) { ... }`：try 体内每次调用返回后与**每条语句执行后**都由编译器插入 `err_get()` 检查，若有 pending error 立即跳到 catch；`e` 收到 `err_msg()` 的字符串，随后错误被清除（`err_clear()`）。try 块入口会先清除之前遗留的错误状态。
 - catch 变量 `e` 的作用域限于 catch 块；可嵌套（最多 16 层 try）。
 - 没有 try 包裹时，pending error 仍然设置，可用 `err_get()` / `err_msg()` / `err_clear()` 手动检查与清除（错误码风格）。
-- 注意：**fatal trap 仍然终止程序**（除零、数组越界、空指针、递归过深等，见 §9），不会被 catch 捕获。
-- 被 `throw` 中断的语句：该语句剩余的表达式的副作用可能已发生（检测点在语句边界）。
+- **未捕获的 throw / 未清除的 pending error**：`main` 返回后若错误仍处于待处理状态，运行时打印 `cyan: uncaught error: <消息>` 到 stderr 并以退出码 **1** 结束（VM / JIT / AOT 一致；不再静默返回 0）。
+- 注意：**fatal trap 仍然终止程序**（除零、数组越界、空指针、递归过深等，见 §9，退出码 70），不会被 catch 捕获。
 
 ### 5.2 FFI（C ABI 动态调用）
 

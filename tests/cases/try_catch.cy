@@ -3,6 +3,14 @@ int fail(int n) {
     return n * 2;
 }
 
+/* throw aborts the enclosing function immediately: the print and return
+ * below never run when bad != 0. */
+int early(int bad) {
+    if (bad) throw("stop");
+    print("early body ran");
+    return 7;
+}
+
 int main() {
     try {
         print(fail(1));
@@ -35,7 +43,8 @@ int main() {
     }
     print(s);
     print(err_get());
-    throw("tail");
+    /* error-code style: failing I/O sets the pending error without a try */
+    string t = file_read("/nonexistent/file/def");
     print(err_get());
     print(err_msg());
     err_clear();
@@ -49,5 +58,12 @@ int main() {
         print(e);
     }
     print(i);
+    try {
+        int v = early(1);
+        print(v);
+    } catch (e) {
+        print("early: " + e);
+    }
+    print(early(0));
     return 0;
 }
