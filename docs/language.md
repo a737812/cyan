@@ -264,6 +264,7 @@ int main() {
 | `gui_alert(title, msg)` | int | 原生消息框（Windows MessageBoxA / macOS CFUserNotification / Linux xmessage 或 zenity） |
 | `double_to_int(x)` | int | 浮点向零截断为整数 |
 | `puts(s)` | int | 打印字符串，不换行 |
+| `format(fmt, ...)` | string | 按 printf 风格格式化：`%d %i %u %x %X %o %c %s %f %F %e %E %g %G %p %%`，支持标志 `- + 空格 # 0`、字段宽度（数字或 `*`）与精度（`.N` 或 `.*`），如 `%.2f`、`%-10s`、`%05d`；`*` 会从实参列表多消耗一个 int |
 | `read_line()` | string | 从标准输入读一行（去掉行尾换行；EOF 返回空串并置 `eof()` 为 1） |
 | `eof()` | int | 最近一次 `read_line()` 是否已到输入末尾（区分 EOF 与空行） |
 | `str_len(s)` | int | 字节长度 |

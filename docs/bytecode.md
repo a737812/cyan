@@ -217,7 +217,7 @@ Cyan 程序以 `.cyb` 文件分发，由 `cyanvm`（解释器 / JIT）执行，�
 | 97 | `gui_flush` | 0 | 0 |
 | 98 | `gui_alert` | 2 | int（1/0） |
 | 99 | `err_die` | 0 | 0（若仍有 pending error：向 stderr 打印 `cyan: uncaught error: …` 并 `exit(1)`；编译器在 `__init__` 调用 `main` 后发射） |
-| 100 | `format` | 2 | string（fmt, tag/value list；%d %s %f %g %x %c %%） |
+| 100 | `format` | 2 | string（fmt, tag/value list；printf 风格：标志/宽度/精度/`*`，%d %i %u %x %X %o %c %s %f %e %g %p %%） |
 | 101 | `str_set` | 3 | string（写入 s[i] 后返回可能已复制的新句柄） |
 | 102 | `ffi_invoke` | 3 | int/double bits（fn, args list, want_double；混合 GP/FP 参数 + 可变参数） |
 | 103 | `map_new` | 0 | map 句柄（字符串键 → i64 值的哈希表，GC 管理） |

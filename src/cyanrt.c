@@ -1590,29 +1590,100 @@ int64_t rt_format(int64_t fmth, int64_t bufh) {
             else { char *_nb = (char *)malloc(ncap); if (!_nb) cyanrt_trap("out of memory"); memcpy(_nb, out, n); out = _nb; heap = 1; } \
             cap = ncap; } \
         memcpy(out + n, (str), _l); n += _l; } while (0)
+#define FMT_NEXT(t, v) do { if (pi < np) { t = d[2 * pi]; v = d[2 * pi + 1]; pi++; } else { t = 0; v = 0; } } while (0)
+#define FMT_EMIT(spec, arg) do { \
+        char _t[256]; \
+        int _el = snprintf(_t, sizeof(_t), (spec), (arg)); \
+        if (_el >= (int)sizeof(_t)) { \
+            char *_eb = (char *)xmalloc((rt_size_t)_el + 1); \
+            snprintf(_eb, (rt_size_t)_el + 1, (spec), (arg)); \
+            FMT_APPEND(_eb, (rt_size_t)_el); free(_eb); \
+        } else if (_el > 0) FMT_APPEND(_t, (rt_size_t)_el); \
+    } while (0)
     for (const char *p = f; *p; p++) {
         if (*p != '%') { FMT_APPEND(p, 1); continue; }
         p++;
         if (*p == '%') { FMT_APPEND("%", 1); continue; }
         if (*p == 0) break;
-        int64_t tag = 0, val = 0;
-        if (pi < np) { tag = d[2 * pi]; val = d[2 * pi + 1]; pi++; }
-        (void)tag;
-        char tmp[128];
-        if (*p == 's') {
-            const char *sv = sdata(val);
-            FMT_APPEND(sv, strlen(sv));
-            continue;
+        char spec[64];
+        int si = 0;
+        spec[si++] = '%';
+        /* flags: - + space # 0 */
+        while (*p == '-' || *p == '+' || *p == ' ' || *p == '#' || *p == '0') {
+            if (si < 48) spec[si++] = *p;
+            p++;
         }
-        int len = 0;
-        if (*p == 'd') len = snprintf(tmp, sizeof(tmp), "%lld", (long long)val);
-        else if (*p == 'f') len = snprintf(tmp, sizeof(tmp), "%.6f", rt_dbits_to_d(val));
-        else if (*p == 'g') len = snprintf(tmp, sizeof(tmp), "%.15g", rt_dbits_to_d(val));
-        else if (*p == 'x') len = snprintf(tmp, sizeof(tmp), "%llx", (unsigned long long)val);
-        else if (*p == 'c') { tmp[0] = (char)val; len = 1; }
-        else { tmp[0] = '%'; tmp[1] = *p; len = 2; }
-        if (len > 0) FMT_APPEND(tmp, len);
+        /* width: digits or '*' (consumes an int argument) */
+        if (*p == '*') {
+            int64_t wt, wv; FMT_NEXT(wt, wv); p++;
+            int w = (wt == 1) ? (int)wv : 0;
+            si += snprintf(spec + si, sizeof(spec) - (rt_size_t)si, "%d", w);
+        } else {
+            while (*p >= '0' && *p <= '9') { if (si < 48) spec[si++] = *p; p++; }
+        }
+        /* precision: '.' digits or '.*' (consumes an int argument) */
+        if (*p == '.') {
+            p++;
+            int prec = -1;
+            if (*p == '*') { int64_t pt, pv; FMT_NEXT(pt, pv); p++; prec = (pt == 1) ? (int)pv : 0; }
+            else if (*p >= '0' && *p <= '9') {
+                prec = 0;
+                while (*p >= '0' && *p <= '9') { prec = prec * 10 + (*p - '0'); p++; if (prec > 100000) prec = 100000; }
+            } else prec = 0;
+            if (prec >= 0) si += snprintf(spec + si, sizeof(spec) - (rt_size_t)si, ".%d", prec);
+        }
+        /* length modifiers are accepted and ignored (Cyan values are 64-bit) */
+        while (*p == 'l' || *p == 'h' || *p == 'z' || *p == 'j' || *p == 't' || *p == 'L') p++;
+        char conv = *p;
+        if (!conv) break;
+        int64_t tag = 0, val = 0;
+        if (conv != '%') FMT_NEXT(tag, val);
+        (void)tag;
+        if (conv == 'd' || conv == 'i') {
+            spec[si++] = 'l'; spec[si++] = 'l'; spec[si++] = 'd'; spec[si] = 0;
+            FMT_EMIT(spec, (long long)val);
+        } else if (conv == 'u' || conv == 'x' || conv == 'X' || conv == 'o') {
+            spec[si++] = 'l'; spec[si++] = 'l'; spec[si++] = conv; spec[si] = 0;
+            FMT_EMIT(spec, (unsigned long long)val);
+        } else if (conv == 'c') {
+            spec[si++] = 'c'; spec[si] = 0;
+            FMT_EMIT(spec, (int)val);
+        } else if (conv == 's') {
+            spec[si++] = 's'; spec[si] = 0;
+            const char *sv = sdata(val);
+            /* strings may be longer than the fixed buffer: format directly when huge */
+            int sl = (int)strlen(sv);
+            if (sl > 200) {
+                /* honour precision manually when it was specified */
+                int maxn = -1;
+                const char *dot = 0;
+                for (const char *q = spec; *q; q++) if (*q == '.') dot = q;
+                if (dot) { maxn = 0; for (const char *q = dot + 1; *q && *q != 's'; q++) if (*q >= '0' && *q <= '9') maxn = maxn * 10 + (*q - '0'); }
+                int plen = maxn >= 0 && maxn < sl ? maxn : sl;
+                int w = 0, left = 0;
+                for (const char *q = spec + 1; *q && *q != '.'; q++) {
+                    if (*q == '-') left = 1;
+                    else if (*q >= '0' && *q <= '9') w = w * 10 + (*q - '0');
+                }
+                if (w > plen && !left) for (int k = 0; k < w - plen; k++) FMT_APPEND(" ", 1);
+                FMT_APPEND(sv, (rt_size_t)plen);
+                if (w > plen && left) for (int k = 0; k < w - plen; k++) FMT_APPEND(" ", 1);
+            } else {
+                FMT_EMIT(spec, sv);
+            }
+        } else if (conv == 'f' || conv == 'F' || conv == 'e' || conv == 'E' || conv == 'g' || conv == 'G' || conv == 'a' || conv == 'A') {
+            spec[si++] = conv; spec[si] = 0;
+            FMT_EMIT(spec, rt_dbits_to_d(val));
+        } else if (conv == 'p') {
+            spec[si++] = 'p'; spec[si] = 0;
+            FMT_EMIT(spec, (void *)(intptr_t)val);
+        } else {
+            char ub[3]; ub[0] = '%'; ub[1] = conv; ub[2] = 0;
+            FMT_APPEND(ub, 2);
+        }
     }
+#undef FMT_EMIT
+#undef FMT_NEXT
 #undef FMT_APPEND
     int64_t res = str_from_buf(out, n);
     if (heap) free(out);
