@@ -131,15 +131,19 @@ int main() {
 
 ## 性能基准
 
-`benchmarks/` 下提供 `fib`、`loop`、`array`、`str` 四个基准，`bash benchmarks/run.sh` 会在
+`benchmarks/` 下提供 `fib`、`loop`、`array`、`str`、`mandel` 五个基准，`bash benchmarks/run.sh` 会在
 解释器 / JIT / AOT 三个后端上分别计时。当前 x86_64 实测（注：AOT 默认 `-O3`，JIT 原生栈帧直接调用）：
 
 | benchmark | 解释器 | JIT | AOT |
 |---|---:|---:|---:|
-| `fib(32)` | 0.158 s | 0.024 s | 0.010 s |
-| 20M 次 `i % 7` 循环 | 0.548 s | 0.095 s | 0.015 s |
-| 10M 次数组读取 | 0.290 s | 0.045 s | 0.015 s |
-| 200k 次 `+=` 拼接 | 0.007 s | 0.003 s | 0.002 s |
+| `fib(32)` | 0.161 s | 0.025 s | 0.011 s |
+| 20M 次 `i % 7` 循环 | 0.522 s | 0.096 s | 0.016 s |
+| 10M 次数组读取 | 0.271 s | 0.046 s | 0.008 s |
+| 200k 次 `+=` 拼接 | 0.009 s | 0.004 s | 0.003 s |
+| `mandel` 512×384 double 运算 | 1.527 s | 0.229 s | 0.035 s |
+
+AOT 与 JIT 的浮点运算（`+ - * /`、比较、`to_double`/`double_to_int`）都直接生成原生 SSE2 / NEON
+指令，不再逐条调用运行时。`mandel` 的 AOT 时间与同机 gcc -O2 编译的 C 版本（33 ms）几乎一致。
 
 JIT 递归/调用已不再有堆帧与 C helper 开销：JIT 到 JIT 调用是原生 `call`/`blr`，
 `fib(32)` 相对解释器约 6.5×，与 AOT 的剩余差距主要来自逐条字节码翻译的指令开销。

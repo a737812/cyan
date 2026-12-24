@@ -129,12 +129,11 @@ static void cmp_reg(Buf *b, int rn, int rm) {
 static void alu_reg(Buf *b, uint32_t base, int rd, int rn, int rm) {
     w32(b, base | ((uint32_t)rm << 16) | ((uint32_t)rn << 5) | (uint32_t)rd);
 }
-/* cond: 0 EQ, 1 NE, 10 GE, 11 LT, 12 GT, 13 LE; result in x0 */
+/* cond: 0 EQ, 1 NE, 2 CS, 3 CC, 4 MI, 5 PL, 6 VS, 7 VC, 8 HI, 9 LS,
+ * 10 GE, 11 LT, 12 GT, 13 LE; result in x0 */
 static void cset_al(Buf *b, int cond) {
-    static const uint32_t base[14] = {
-        0x9A9F17E0u, 0x9A9F07E0u, 0, 0, 0, 0, 0, 0, 0, 0, 0x9A9FB7E0u, 0x9A9FA7E0u, 0x9A9FD7E0u, 0x9A9FC7E0u
-    };
-    w32(b, base[cond]);
+    /* CSINC x0, xzr, xzr, invert(cond) */
+    w32(b, 0x9A9F07E0u | (((uint32_t)(cond ^ 1) & 0xFu) << 12));
 }
 static void b_rel(Buf *b) { w32(b, 0x14000000u); }
 static void cbz_rel(Buf *b, int rt, int nz) { w32(b, (nz ? 0xB5000000u : 0xB4000000u) | (uint32_t)rt); }
@@ -201,6 +200,12 @@ static void load_st_top(Buf *b, int rt, int disp_words) {
 static void store_st_top(Buf *b, int rt, int disp_words) {
     if (disp_words == 0) str_reg(b, rt, 21, 20);
     else { sub_imm(b, 16, 20, (uint32_t)disp_words); str_reg(b, rt, 21, 16); }
+}
+static void ldr_d_reg(Buf *b, int rt, int rn, int rm) {
+    w32(b, 0xFC607800u | ((uint32_t)rm << 16) | ((uint32_t)rn << 5) | (uint32_t)rt);
+}
+static void str_d_reg(Buf *b, int rt, int rn, int rm) {
+    w32(b, 0xFC207800u | ((uint32_t)rm << 16) | ((uint32_t)rn << 5) | (uint32_t)rt);
 }
 static void push_x0(Buf *b) { str_reg(b, 0, 21, 20); add_imm(b, 20, 20, 1); }
 static void pop_x0(Buf *b) { sub_imm(b, 20, 20, 1); ldr_reg(b, 0, 21, 20); }
@@ -537,6 +542,51 @@ static JitFn compile_func(uint32_t fidx) {
         }
         case OP_CALLN: {
             uint32_t ni = rd_u32(c + pc + 1);
+            if (ni >= NAT_FADD && ni <= NAT_FDIV) {
+                uint32_t base = 0x1E602800u; /* fadd */
+                if (ni == NAT_FSUB) base = 0x1E603800u;
+                else if (ni == NAT_FMUL) base = 0x1E600800u;
+                else if (ni == NAT_FDIV) base = 0x1E601800u;
+                sub_imm(&b, 20, 20, 1);
+                sub_imm(&b, 16, 20, 1);
+                ldr_d_reg(&b, 0, 21, 16);
+                ldr_d_reg(&b, 1, 21, 20);
+                w32(&b, base | (1u << 16));            /* d0 = d0 op d1 */
+                str_d_reg(&b, 0, 21, 16);
+                break;
+            }
+            if (ni == NAT_FNEG) {
+                sub_imm(&b, 16, 20, 1);
+                ldr_d_reg(&b, 0, 21, 16);
+                w32(&b, 0x1E614000u);                  /* fneg d0, d0 */
+                str_d_reg(&b, 0, 21, 16);
+                break;
+            }
+            if (ni >= NAT_FLT && ni <= NAT_FNE) {
+                static const int conds[6] = { 4, 9, 12, 10, 0, 1 }; /* MI LS GT GE EQ NE */
+                sub_imm(&b, 20, 20, 1);
+                sub_imm(&b, 16, 20, 1);
+                ldr_d_reg(&b, 0, 21, 16);
+                ldr_d_reg(&b, 1, 21, 20);
+                w32(&b, 0x1E602000u | (1u << 16));     /* fcmp d0, d1 */
+                cset_al(&b, conds[ni - NAT_FLT]);
+                str_reg(&b, 0, 21, 16);
+                break;
+            }
+            if (ni == NAT_TO_DOUBLE) {
+                sub_imm(&b, 16, 20, 1);
+                ldr_reg(&b, 0, 21, 16);
+                w32(&b, 0x9E620000u);                  /* scvtf d0, x0 */
+                str_d_reg(&b, 0, 21, 16);
+                break;
+            }
+            if (ni == NAT_DOUBLE_TO_INT) {
+                sub_imm(&b, 16, 20, 1);
+                ldr_d_reg(&b, 0, 21, 16);
+                w32(&b, 0x9E780000u);                  /* fcvtzs x0, d0 */
+                str_reg(&b, 0, 21, 16);
+                break;
+            }
             uint32_t ac = cyanrt_argc[ni];
             arm_trap_loc(&b, fn, pc);
             mov_imm64(&b, 0, ni);

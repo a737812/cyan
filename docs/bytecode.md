@@ -234,8 +234,9 @@ Cyan 程序以 `.cyb` 文件分发，由 `cyanvm`（解释器 / JIT）执行，�
     并为每个函数生成递归计数包装器；若最坏帧过大，上限会自动下调以适配 C 栈。
 - JIT（`cyanjit_x64.c` / `cyanjit_arm64.c`）在进程内把字节码翻译为机器码；无法编译的函数回退解释器；
   设置 `CYAN_JIT=0` 可强制纯解释执行。
-- AOT（`cyanaot`）把每个函数翻译成一个 C 函数（`fnbody_<i>` + 深度检查包装 `fn_<i>`），默认用 `-O2` 编译
-  （可用 `CYAN_AOT_OPT` 覆盖），附带内嵌的运行时源码编译成本机 ELF；生成的程序先把常量池包装成字符串句柄，
+- AOT（`cyanaot`）把每个函数翻译成一个 C 函数（`fnbody_<i>` + 深度检查包装 `fn_<i>`），默认用 `-O3` 编译
+  （`CYAN_AOT_OPT` 可覆盖，支持空格分隔的多个开关如 `CYAN_AOT_OPT="-O3 -flto"`），附带内嵌的运行时源码编译成本机 ELF；
+  浮点算术/比较/转换（`FADD … DOUBLE_TO_INT`）直接生成 C `double` 表达式内联，不经 `cyanrt_native`；生成的程序先把常量池包装成字符串句柄，
   再 `cyanrt_init(argc-1, argv+1)` 并调用入口函数。AOT 的 `st[]` 分析失败会报错而不是生成不安全代码。
 
 ## 6. 版本与兼容性

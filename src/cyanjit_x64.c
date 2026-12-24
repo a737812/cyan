@@ -181,6 +181,16 @@ static void st_store(Buf *b, int reg, int disp) {
     eb(b, 0xDD);
     eb(b, (uint8_t)disp);
 }
+static void st_loadsd(Buf *b, int xmm, int disp) {
+    eb(b, 0xF2); rex(b, 1, xmm >= 8, 0, 1);
+    eb(b, 0x0F); eb(b, 0x10);
+    eb(b, (uint8_t)(0x44 | ((xmm & 7) << 3))); eb(b, 0xDD); eb(b, (uint8_t)disp);
+}
+static void st_storesd(Buf *b, int xmm, int disp) {
+    eb(b, 0xF2); rex(b, 1, xmm >= 8, 0, 1);
+    eb(b, 0x0F); eb(b, 0x11);
+    eb(b, (uint8_t)(0x44 | ((xmm & 7) << 3))); eb(b, 0xDD); eb(b, (uint8_t)disp);
+}
 /* op rax, [r13 + rbx*8] */
 static void alu_st(Buf *b, uint8_t op) {
     rex(b, 1, 0, 0, 1);
@@ -612,6 +622,56 @@ static JitFn compile_func(uint32_t fidx) {
         }
         case OP_CALLN: {
             uint32_t ni = rd_u32(c + pc + 1);
+            /* Pure double arithmetic/comparison: emit SSE2 directly. */
+            if (ni >= NAT_FADD && ni <= NAT_FDIV) {
+                uint8_t sop = 0x58; /* addsd */
+                if (ni == NAT_FSUB) sop = 0x5C;
+                else if (ni == NAT_FMUL) sop = 0x59;
+                else if (ni == NAT_FDIV) sop = 0x5E;
+                dec_rbx(&b);
+                st_loadsd(&b, 0, -8);
+                st_loadsd(&b, 1, 0);
+                eb(&b, 0xF2); eb(&b, 0x0F); eb(&b, sop); eb(&b, 0xC1);
+                st_storesd(&b, 0, -8);
+                break;
+            }
+            if (ni == NAT_FNEG) {
+                st_load(&b, 0, -8);
+                mov_r_imm64(&b, 11, 0x8000000000000000ULL);
+                rex(&b, 1, 1, 0, 0); eb(&b, 0x31); eb(&b, 0xD8); /* xor rax, r11 */
+                st_store(&b, 0, -8);
+                break;
+            }
+            if (ni >= NAT_FLT && ni <= NAT_FNE) {
+                static const int ccs[6] = { 0x92, 0x96, 0x97, 0x93, 0x94, 0x95 };
+                int cc = ccs[ni - NAT_FLT];
+                int need_np = (ni == NAT_FLT || ni == NAT_FLE || ni == NAT_FEQ || ni == NAT_FNE);
+                int is_or = (ni == NAT_FNE);
+                dec_rbx(&b);
+                st_loadsd(&b, 0, -8);
+                st_loadsd(&b, 1, 0);
+                eb(&b, 0x66); eb(&b, 0x0F); eb(&b, 0x2E); eb(&b, 0xC1); /* ucomisd xmm0, xmm1 */
+                eb(&b, 0x0F); eb(&b, cc); eb(&b, 0xC0);                 /* setcc al */
+                if (need_np) {
+                    eb(&b, 0x0F); eb(&b, is_or ? 0x9A : 0x9B); eb(&b, 0xC1); /* setp/setnp cl */
+                    eb(&b, is_or ? 0x08 : 0x20); eb(&b, 0xC8);              /* or/and al, cl */
+                }
+                eb(&b, 0x0F); eb(&b, 0xB6); eb(&b, 0xC0);               /* movzx eax, al */
+                st_store(&b, 0, -8);
+                break;
+            }
+            if (ni == NAT_TO_DOUBLE) {
+                st_load(&b, 0, -8);
+                eb(&b, 0xF2); eb(&b, 0x48); eb(&b, 0x0F); eb(&b, 0x2A); eb(&b, 0xC0); /* cvtsi2sd xmm0, rax */
+                st_storesd(&b, 0, -8);
+                break;
+            }
+            if (ni == NAT_DOUBLE_TO_INT) {
+                st_loadsd(&b, 0, -8);
+                eb(&b, 0xF2); eb(&b, 0x48); eb(&b, 0x0F); eb(&b, 0x2C); eb(&b, 0xC0); /* cvttsd2si rax, xmm0 */
+                st_store(&b, 0, -8);
+                break;
+            }
             uint32_t ac = cyanrt_argc[ni];
             jit_set_trap_loc(&b, fn, pc);                        /* natives may trap */
             eb(&b, 0xBF); e32(&b, ni);               /* mov edi, ni */

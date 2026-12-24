@@ -1,5 +1,29 @@
 # Changelog
 
+## v2.6.1
+
+浮点原生代码生成（AOT 与 JIT 的 x86_64 / AArch64 三个后端）。
+
+- **AOT 浮点内联**：`cyanaot` 不再把 `FADD/FSUB/FMUL/FDIV/FNEG/FLT/FLE/FGT/FGE/FEQ/FNE/TO_DOUBLE/DOUBLE_TO_INT`
+  降级为 `cyanrt_native()` 跨编译单元调用，而是直接生成 C 的 `double` 表达式（位模式与 `double` 用 union
+  互转，gcc 会优化成单条 `mulsd/addsd/...`）；同时这些指令不再写 `cyanrt_trap_*` 全局、不再调
+  `cyanrt_gc_poll()`。
+- **JIT 浮点内联**：x86_64 用 SSE2（`movsd/addsd/subsd/mulsd/divsd/ucomisd` + `setcc`、`cvtsi2sd`/`cvttsd2si`、
+  符号位异或取负）直接生成机器码；AArch64 用 `fadd/fsub/fmul/fdiv/fneg/fcmp/cset`、`scvtf`/`fcvtzs` 直接生成。
+  比较运算正确处理 NaN（无序时 `< <= > >= ==` 为 0、`!=` 为 1）。
+- **`CYAN_AOT_OPT` 支持多个开关**：按空白拆分后逐个传给 C 编译器（如 `CYAN_AOT_OPT="-O3 -flto"`）。
+- 新增 `benchmarks/mandel.cy`（512×384 Mandelbrot 逃逸时间，纯 double 运算）。
+- 新增 `tests/cases/float_cmp.cy`（浮点比较含 NaN、取负、类型转换，三后端逐字节比对）。
+
+性能（x86_64, `-O3`，本仓库基准）：
+
+| 基准 | v2.6.0 解释器 | v2.6.0 JIT | v2.6.0 AOT | v2.6.1 解释器 | v2.6.1 JIT | v2.6.1 AOT |
+|---|---:|---:|---:|---:|---:|---:|
+| `mandel`（纯 double 运算） | 1.55 s | 0.53 s | 0.40 s | 1.53 s | 0.23 s | **0.035 s** |
+
+含 589,824 字节 PPM 拼装（每像素 `format` + `str_append`）的完整渲染器：AOT 403 ms → 113 ms，
+纯数学部分 34 ms（同机 gcc -O2 的 C 版本 33 ms），输出 md5 一致。
+
 ## v2.6.0
 
 大批量消除能力缺口（豆包批次一/二 + FFI 扩展 + 真·在线包管理器）。
