@@ -29,7 +29,7 @@ Hello, Cyan!
 - **完整的数据模型**：`int`（64 位）、`string`（共享可变缓冲区，`+=` 原地追加摊还 O(1)、`+` 新建、`str_copy` 独立副本）、
   `strings`（字符串数组）、`int a[N]`、`bool`、`const`（强制只读），全局变量与数组，C 风格数组形参 `int a[]`
 - **结构体数组与 `list` 字段**：`P arr[4];` 元素自动构造、`arr[i].f` 读写；结构体 `list` 字段自动初始化空表；`P b = a;` 赋值按值复制（不再是别名）
-- **图形界面 `gui_*`**：`gui_open/clear/rect/text/flush/poll/close/alert` 单窗口即时模式 API（Linux/BSD/Android X11、Windows GDI、macOS Cocoa 动态 Objective-C 运行时），运行时动态绑定无需系统头文件，无显示时安全返回 0
+- **图形界面 `gui_*`**：完整的单窗口即时模式 GUI API——窗口管理（`open/close/poll/width/height/set_title/set_size/fullscreen/alert`）、绘制（`clear/pixel/rect/rect_line/line/circle/circle_line/ellipse/ellipse_line/triangle/text/text_ex/text_width/text_height/flush`）、输入（鼠标坐标/按键/释放/滚轮，键盘字符/按下/按住与方向键/功能键编码）、系统剪贴板（`clipboard_set/get`）与基础控件（`button/checkbox/slider/input`）；Linux/BSD/Android X11、Windows Win32 GDI、macOS Cocoa 动态运行时，无需系统头文件，无显示时安全返回 0/空串
 - **FFI（C ABI 动态调用）**：`ffi_open`/`ffi_sym`/`ffi_call`/`ffi_call_i32`/`ffi_to_cstr`/`ffi_from_cstr`/`ffi_free`/`ffi_err` —— dlopen 任意共享库，最多 6 个整数/指针实参的 C 函数调用；失败走可恢复错误
 - **语言完备性**：`enum`、`const int` 常量折叠（数组大小/全局初始化/`enum` 值）、数组初始化器（`int a[N]={…}` / `a[]={…}`，支持 int/string/double/struct）、`format`（printf 风格，含标志/宽度/精度如 `%.2f` `%-10s` `%05d` `%*d`）、按值嵌套结构体（`a.b.c`）、`static` 局部变量、字符串下标读写 `s[i]=c`、`double` 数组、全局结构体数组、嵌套命名空间与限定全局变量赋值、未使用变量警告
 - **FFI 扩展**：`ffi_invoke` / `ffi_invoke_d` 支持混合 int/指针/string/double 实参（≤6 GP + 8 FP 寄存器）、`double` 返回值和可变参数函数（printf 类）

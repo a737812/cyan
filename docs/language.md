@@ -149,26 +149,118 @@ double p = ffi_invoke_d(ffi_sym(lb, "pow"), 2.0, 10.0);    // 返回 double（10
 - 失败（`dlopen`/`dlsym` 找不到）不 trap，而是设置 pending error，`ffi_err()` 取消息（也可配合 `try/catch`）。
 - AOT 产物以动态链接方式调用系统 libc（glibc ≥ 2.34 / musl 均自带 `dlopen`）。
 
-### 5.3 图形界面（`gui_*`，最小即时模式）
+### 5.3 图形界面（`gui_*` 即时模式）
 
 ```c
-if (gui_open("My App", 400, 300) == 1) {
-    for (int f = 0; f < 600; f++) {
+int main() {
+    if (gui_open("My App", 640, 480) == 0) {
+        print("no display available");
+        return 0;
+    }
+    string name = "";
+    int volume = 50;
+    int flags = 1;
+    for (int frame = 0; frame < 100000; frame++) {
         gui_clear(0x1e1e2e);
         gui_rect(40, 40, 120, 60, 0xe06c75);
-        gui_text(40, 140, "Hello from Cyan!", 0xffffff);
+        gui_rect_line(40, 40, 120, 60, 0xffffff);
+        gui_line(180, 70, 320, 70, 0x98c379);
+        gui_circle(400, 130, 36, 0x61afef);
+        gui_circle_line(400, 130, 36, 0xffffff);
+        gui_ellipse(500, 130, 50, 24, 0xc678dd);
+        gui_triangle(40, 130, 120, 130, 80, 200, 0xe5c07b);
+        gui_text(40, 220, "Hello from Cyan!", 0xffffff);
+        gui_text_ex(40, 240, "scaled text", 0x61afef, 2);   // 字号 2 倍
+        int tw = gui_text_width("Hello", 1);
+        int th = gui_text_height(1);
+        if (gui_button(40, 280, 120, 32, "Click me") == 1) {
+            print("clicked");
+        }
+        flags = gui_checkbox(180, 286, "Enable", flags);
+        volume = gui_slider(300, 286, 180, volume, 100);
+        name = gui_input(40, 330, 240, 28, name);
+        if (gui_key_pressed(27)) break;        // Esc 退出
         gui_flush();
-        if (gui_poll() == 1) break;   // 用户关闭窗口
+        if (gui_poll() == 1) break;            // 窗口被关闭
         sleep_ms(16);
     }
     gui_close();
+    return 0;
 }
 ```
-- 单窗口、无事件回调的即时模式 API：每帧重绘。需要用户交互控件/多窗口时可在此基础上用 `ffi_*` 直接调系统库。
-- 平台实现全部在运行时内用 `dlopen`/`LoadLibraryA` 动态绑定，编译期不需要任何系统头文件（VM/JIT/AOT 三后端通用）。
-- 无显示环境（`DISPLAY` 未设置）下 `gui_open` 返回 0，其余绘制调用是安全空操作。
-- 平台矩阵：Linux/BSD → X11；Windows → Win32 GDI；macOS → Cocoa（Objective-C 运行时动态加载）+ CoreFoundation 消息框；Android → 走 X11 路径（Termux:X11 / XServer）。
-- 测试：`tests/cases/gui_api.cy`（无显示环境下所有调用返回 0，三后端一致）与可运行示例 `examples/gui_demo.cy`。
+
+即时模式：每帧先 `gui_poll()` 取输入，再调用绘制函数，最后 `gui_flush()` 呈现。坐标原点在左上角、单位为像素，颜色为 `0xRRGGBB`。
+
+**绘制**
+
+| 函数 | 说明 |
+| --- | --- |
+| `gui_clear(color)` | 用颜色清空整个窗口 |
+| `gui_pixel(x, y, color)` | 画一个像素点 |
+| `gui_rect(x, y, w, h, color)` | 填充矩形 |
+| `gui_rect_line(x, y, w, h, color)` | 矩形边框 |
+| `gui_line(x1, y1, x2, y2, color)` | 直线 |
+| `gui_circle(cx, cy, r, color)` | 填充圆 |
+| `gui_circle_line(cx, cy, r, color)` | 圆边框 |
+| `gui_ellipse(cx, cy, rx, ry, color)` | 填充椭圆 |
+| `gui_ellipse_line(cx, cy, rx, ry, color)` | 椭圆边框 |
+| `gui_triangle(x1, y1, x2, y2, x3, y3, color)` | 填充三角形 |
+| `gui_text(x, y, str, color)` | 以默认字号（12px）绘制文本 |
+| `gui_text_ex(x, y, str, color, size)` | 按字号倍率 `size`（1–32，1 为默认 12px）绘制文本 |
+| `gui_text_width(str, size)` | 返回文本像素宽度估算值（每个字节 `6 * size` 像素） |
+| `gui_text_height(size)` | 返回文本像素高度 `12 * size` |
+| `gui_flush()` | 提交并显示本帧绘制 |
+
+**窗口**
+
+| 函数 | 返回值 | 说明 |
+| --- | --- | --- |
+| `gui_open(title, w, h)` | int | 打开窗口（宽高默认 320×240），成功返回 1；无显示环境返回 0 |
+| `gui_close()` | int | 关闭窗口并释放资源，返回 0 |
+| `gui_poll()` | int | 处理全部待处理事件并开启新一帧的输入状态；窗口被关闭返回 1 |
+| `gui_width()` / `gui_height()` | int | 当前客户区宽高（随窗口缩放实时更新；未打开时为 0） |
+| `gui_set_title(str)` | int | 更新窗口标题 |
+| `gui_set_size(w, h)` | int | 调整客户区尺寸 |
+| `gui_fullscreen(on)` | int | 切换全屏（`on` 非 0 进入、0 退出） |
+| `gui_alert(title, msg)` | int | 原生消息框（Linux 下以后台分离方式弹出 `xmessage`/`zenity`，立即返回） |
+
+**输入事件**
+
+| 函数 | 说明 |
+| --- | --- |
+| `gui_mouse_x()` / `gui_mouse_y()` | 鼠标在客户区内的坐标 |
+| `gui_mouse_down(button)` | 1 表示按键当前被按住；`button`：1 左键、2 中键、3 右键 |
+| `gui_mouse_pressed(button)` | 本帧内刚按下返回 1 |
+| `gui_mouse_released(button)` | 本帧内刚释放返回 1 |
+| `gui_mouse_wheel()` | 本帧滚轮增量（向上为正、向下为负） |
+| `gui_key()` | 本帧最后输入的字符编码（ASCII），无输入为 0 |
+| `gui_key_pressed(code)` | 本帧内该键刚按下返回 1 |
+| `gui_key_down(code)` | 该键当前被按住返回 1 |
+
+按键编码：可打印字符使用其 ASCII 码（字母不区分大小写）；`8` Backspace、`9` Tab、`13` Enter、`27` Esc、`127` Delete；方向键 `1001` 左 / `1002` 上 / `1003` 右 / `1004` 下；修饰键 `1005` Shift / `1006` Ctrl / `1007` Alt；`1008` Home、`1009` End、`1010` PageUp、`1011` PageDown；功能键 `1020`–`1031` 对应 F1–F12。
+
+**剪贴板**
+
+| 函数 | 说明 |
+| --- | --- |
+| `gui_clipboard_set(str)` | 写入系统剪贴板文本，成功返回 1 |
+| `gui_clipboard_get()` | 读取系统剪贴板文本，失败或为空返回 `""` |
+
+**基础控件**（全部返回新状态/事件，由调用方保存状态）
+
+| 函数 | 说明 |
+| --- | --- |
+| `gui_button(x, y, w, h, label)` | 绘制按钮，本帧被点击返回 1 |
+| `gui_checkbox(x, y, label, checked)` | 绘制复选框并返回新的勾选状态（0/1） |
+| `gui_slider(x, y, w, value, maxval)` | 绘制水平滑块并返回新值（0–`maxval`）；按下/拖动轨道时随鼠标位置更新 |
+| `gui_input(x, y, w, h, text)` | 绘制文本框并返回编辑后的字符串；点击框内获得焦点，支持字符输入与 Backspace |
+
+**平台与实现**
+
+- 运行时动态绑定系统库，编译期不需要系统头文件，VM / JIT / AOT 三后端行为一致：Linux/BSD/Android 经 `dlopen("libX11.so.6")` 绑定 X11（绘图、键鼠/滚轮/窗口缩放/关闭事件、X11 选区剪贴板、EWMH 全屏）；Windows 绑定 `user32.dll`/`gdi32.dll`/`kernel32.dll`（GDI 绘制、窗口消息键鼠事件、`MessageBoxA`、剪贴板）；macOS 通过动态 Objective-C 运行时绑定 Cocoa/AppKit（窗口、`NSView` 显示列表绘制、`NSEvent` 事件、`NSPasteboard` 剪贴板）以及 CoreFoundation 消息框。
+- 无显示环境（如未设置 `DISPLAY`）下 `gui_open` 返回 0，其余绘制与控件调用是空操作，查询函数返回 0 或 `""`，便于脚本与 CI 直接运行。
+- 文本绘制支持字号倍率（Linux 通过 X 核心字体按像素大小加载，Windows 通过 `CreateFontA`，macOS 通过 `NSFont systemFontOfSize:`）；宽度/高度查询可用于居中与布局计算。
+- 测试：`tests/cases/gui_api.cy`（无显示环境基础调用全部返回 0）与 `tests/cases/gui_full.cy`（覆盖全部新增绘制、输入、剪贴板、控件与窗口函数的无显示行为），以及可运行示例 `examples/gui_demo.cy`。
 
 ## 6. 赋值与自增
 

@@ -139,6 +139,37 @@ const unsigned char cyanrt_argc[NAT_COUNT] = {
     /* 108 MAP_LEN       */ 1,
     /* 109 MAP_KEYS      */ 1,
     /* 110 MAP_CLEAR     */ 1,
+    /* 111 GUI_PIXEL        */ 3,
+    /* 112 GUI_RECT_LINE    */ 5,
+    /* 113 GUI_LINE         */ 5,
+    /* 114 GUI_CIRCLE       */ 4,
+    /* 115 GUI_CIRCLE_LINE  */ 4,
+    /* 116 GUI_TRIANGLE     */ 7,
+    /* 117 GUI_TEXT_EX      */ 5,
+    /* 118 GUI_TEXT_WIDTH   */ 2,
+    /* 119 GUI_WIDTH        */ 0,
+    /* 120 GUI_HEIGHT       */ 0,
+    /* 121 GUI_SET_TITLE    */ 1,
+    /* 122 GUI_SET_SIZE     */ 2,
+    /* 123 GUI_MOUSE_X      */ 0,
+    /* 124 GUI_MOUSE_Y      */ 0,
+    /* 125 GUI_MOUSE_DOWN   */ 1,
+    /* 126 GUI_MOUSE_PRESSED*/ 1,
+    /* 127 GUI_MOUSE_RELEASED*/ 1,
+    /* 128 GUI_MOUSE_WHEEL  */ 0,
+    /* 129 GUI_KEY          */ 0,
+    /* 130 GUI_KEY_PRESSED  */ 1,
+    /* 131 GUI_KEY_DOWN     */ 1,
+    /* 132 GUI_CLIPBOARD_SET*/ 1,
+    /* 133 GUI_CLIPBOARD_GET*/ 0,
+    /* 134 GUI_BUTTON       */ 5,
+    /* 135 GUI_CHECKBOX     */ 4,
+    /* 136 GUI_SLIDER       */ 5,
+    /* 137 GUI_INPUT        */ 5,
+    /* 138 GUI_FULLSCREEN   */ 1,
+    /* 139 GUI_ELLIPSE      */ 5,
+    /* 140 GUI_ELLIPSE_LINE */ 5,
+    /* 141 GUI_TEXT_HEIGHT  */ 1,
 };
 
 void cyanrt_init(int argc, char **argv) {
@@ -1060,12 +1091,13 @@ int64_t rt_ffi_free(int64_t p) {
     return 0;
 }
 
-/* ---------------- GUI: minimal immediate-mode single window ----------------
- * Linux/BSD: X11 via dlopen("libX11.so.6") (no build-time headers needed).
- * Windows:   user32.dll / gdi32.dll via LoadLibraryA/GetProcAddress.
- * macOS:     Cocoa window via dynamic Objective-C runtime (AppKit); gui_alert via CoreFoundation.
- * No display / unsupported platform: gui_open returns 0, draw calls are no-ops.
- * Colors are 0xRRGGBB. */
+/* ---------------- GUI: full immediate-mode single window ----------------
+ * Linux/BSD/Android: X11 via dlopen("libX11.so.6") (no build-time headers).
+ * Windows: user32.dll / gdi32.dll / kernel32.dll via LoadLibraryA/GetProcAddress.
+ * macOS: Cocoa window + clipboard through the dynamic Objective-C runtime.
+ * No display / unsupported platform: gui_open returns 0, draw calls are no-ops
+ * and the input/clipboard queries return 0 / "".
+ * Colors are 0xRRGGBB. Coordinates are pixels with origin at the top-left. */
 #if defined(_WIN32)
 #define GUI_PLATFORM 1
 #elif defined(__APPLE__)
@@ -1073,6 +1105,93 @@ int64_t rt_ffi_free(int64_t p) {
 #else
 #define GUI_PLATFORM 0
 #endif
+
+/* ---- shared input / window state (all backends) ---- */
+#define GUI_KEY_MAX 1200
+#define GUI_KEY_LEFT   1001
+#define GUI_KEY_UP     1002
+#define GUI_KEY_RIGHT  1003
+#define GUI_KEY_DOWN   1004
+#define GUI_KEY_SHIFT  1005
+#define GUI_KEY_CTRL   1006
+#define GUI_KEY_ALT    1007
+#define GUI_KEY_HOME   1008
+#define GUI_KEY_END    1009
+#define GUI_KEY_PGUP   1010
+#define GUI_KEY_PGDN   1011
+#define GUI_KEY_F1     1020
+
+static int g_gui_w = 0, g_gui_h = 0;
+static int g_gui_closed = 0;
+static int g_gui_mx = 0, g_gui_my = 0;
+static unsigned char g_gui_mdown[4], g_gui_mpressed[4], g_gui_mreleased[4];
+static int g_gui_wheel = 0;
+static int g_gui_key_last = 0;
+static unsigned char g_gui_keyp[GUI_KEY_MAX], g_gui_keyd[GUI_KEY_MAX];
+static char g_gui_typed[128];
+static int g_gui_typed_n = 0;
+static int g_gui_active_input = 0;
+static char g_gui_input_buf[1024];
+
+static void gui_state_clear(void) {
+    g_gui_w = 0; g_gui_h = 0; g_gui_closed = 0;
+    g_gui_mx = 0; g_gui_my = 0; g_gui_wheel = 0; g_gui_key_last = 0;
+    memset(g_gui_mdown, 0, sizeof(g_gui_mdown));
+    memset(g_gui_mpressed, 0, sizeof(g_gui_mpressed));
+    memset(g_gui_mreleased, 0, sizeof(g_gui_mreleased));
+    memset(g_gui_keyp, 0, sizeof(g_gui_keyp));
+    memset(g_gui_keyd, 0, sizeof(g_gui_keyd));
+    g_gui_typed_n = 0;
+    g_gui_active_input = 0;
+    g_gui_input_buf[0] = 0;
+}
+static void gui_state_size(int w, int h) {
+    g_gui_w = w > 0 ? w : 0;
+    g_gui_h = h > 0 ? h : 0;
+}
+static void gui_frame_reset(void) {
+    g_gui_wheel = 0; g_gui_key_last = 0; g_gui_typed_n = 0;
+    memset(g_gui_mpressed, 0, sizeof(g_gui_mpressed));
+    memset(g_gui_mreleased, 0, sizeof(g_gui_mreleased));
+    memset(g_gui_keyp, 0, sizeof(g_gui_keyp));
+}
+static void gui_key_press_code(int code) {
+    if (code <= 0 || code >= GUI_KEY_MAX) return;
+    if (!g_gui_keyd[code]) g_gui_keyp[code] = 1;
+    g_gui_keyd[code] = 1;
+    if (code >= 'A' && code <= 'Z') {
+        int lo = code + 32;
+        if (!g_gui_keyd[lo]) g_gui_keyp[lo] = 1;
+        g_gui_keyd[lo] = 1;
+    } else if (code >= 'a' && code <= 'z') {
+        int up = code - 32;
+        if (!g_gui_keyd[up]) g_gui_keyp[up] = 1;
+        g_gui_keyd[up] = 1;
+    }
+}
+static void gui_key_char(int ch) {
+    if (ch < 0 || ch >= GUI_KEY_MAX) return;
+    gui_key_press_code(ch);
+    g_gui_key_last = ch;
+    if (g_gui_typed_n < (int)sizeof(g_gui_typed)) g_gui_typed[g_gui_typed_n++] = (char)ch;
+}
+static void gui_key_release(int code) {
+    if (code <= 0 || code >= GUI_KEY_MAX) return;
+    g_gui_keyd[code] = 0;
+    if (code >= 'A' && code <= 'Z') g_gui_keyd[code + 32] = 0;
+    else if (code >= 'a' && code <= 'z') g_gui_keyd[code - 32] = 0;
+}
+static void gui_mouse_move(int x, int y) { g_gui_mx = x; g_gui_my = y; }
+static void gui_mouse_button(int b, int down) {
+    if (b < 1 || b > 3) return;
+    if (down) {
+        if (!g_gui_mdown[b]) g_gui_mpressed[b] = 1;
+        g_gui_mdown[b] = 1;
+    } else {
+        if (g_gui_mdown[b]) g_gui_mreleased[b] = 1;
+        g_gui_mdown[b] = 0;
+    }
+}
 
 #if GUI_PLATFORM == 0
 typedef void *(*gui_XOpenDisplay)(const char *);
@@ -1094,9 +1213,38 @@ typedef int (*gui_XDrawString)(void *, unsigned long, void *, int, int, const ch
 typedef int (*gui_XDestroyWindow)(void *, unsigned long);
 typedef int (*gui_XFreeGC)(void *, void *);
 typedef int (*gui_XCloseDisplay)(void *);
+typedef int (*gui_XLookupString)(void *, char *, int, unsigned long *, void *);
+typedef int (*gui_XResizeWindow)(void *, unsigned long, unsigned int, unsigned int);
+typedef unsigned long (*gui_XInternAtom)(void *, const char *, int);
+typedef int (*gui_XSetSelectionOwner)(void *, unsigned long, unsigned long, unsigned long);
+typedef unsigned long (*gui_XGetSelectionOwner)(void *, unsigned long);
+typedef int (*gui_XChangeProperty)(void *, unsigned long, unsigned long, unsigned long, int, int, const unsigned char *, int);
+typedef int (*gui_XSendEvent)(void *, unsigned long, int, long, void *);
+typedef int (*gui_XGetWindowProperty)(void *, unsigned long, unsigned long, long, long, int, unsigned long, unsigned long *, int *, unsigned long *, unsigned long *, unsigned char **);
+typedef int (*gui_XConvertSelection)(void *, unsigned long, unsigned long, unsigned long, unsigned long, unsigned long);
+typedef int (*gui_XFree)(void *);
+typedef int (*gui_XDisplayWidth)(void *, int);
+typedef int (*gui_XDisplayHeight)(void *, int);
+typedef int (*gui_XSetWMProtocols)(void *, unsigned long, unsigned long *, int);
+typedef void *(*gui_XLoadQueryFont)(void *, const char *);
+typedef int (*gui_XSetFont)(void *, void *, unsigned long);
+typedef int (*gui_XFreeFont)(void *, void *);
+typedef int (*gui_XErrorHandler)(void *, void *);
+typedef gui_XErrorHandler (*gui_XSetErrorHandler)(gui_XErrorHandler);
+
 static void *g_x11 = 0, *g_xdpy = 0;
-static unsigned long g_xwin = 0, g_xgc = 0;
+static unsigned long g_xwin = 0, g_xgc = 0, g_xgcf = 0;
 static int g_xw = 0, g_xh = 0;
+static unsigned long g_x_atom_clip = 0, g_x_atom_utf8 = 0, g_x_atom_targets = 0;
+static unsigned long g_x_atom_text = 0, g_x_atom_prop = 0;
+static unsigned long g_x_atom_wmproto = 0, g_x_atom_wmdel = 0;
+static unsigned long g_x_atom_state = 0, g_x_atom_full = 0;
+static char g_x_clip[65536];
+static int g_x_clip_has = 0;
+#define GUI_XFONT_MAX 8
+static void *g_xfonts[GUI_XFONT_MAX];
+static int g_xfsize[GUI_XFONT_MAX];
+static int g_xfont_n = 0;
 static gui_XOpenDisplay p_XOpenDisplay;
 static gui_XCreateSimpleWindow p_XCreateSimpleWindow;
 static gui_XSelectInput p_XSelectInput;
@@ -1116,6 +1264,24 @@ static gui_XDrawString p_XDrawString;
 static gui_XDestroyWindow p_XDestroyWindow;
 static gui_XFreeGC p_XFreeGC;
 static gui_XCloseDisplay p_XCloseDisplay;
+static gui_XLookupString p_XLookupString;
+static gui_XResizeWindow p_XResizeWindow;
+static gui_XInternAtom p_XInternAtom;
+static gui_XSetSelectionOwner p_XSetSelectionOwner;
+static gui_XGetSelectionOwner p_XGetSelectionOwner;
+static gui_XChangeProperty p_XChangeProperty;
+static gui_XSendEvent p_XSendEvent;
+static gui_XGetWindowProperty p_XGetWindowProperty;
+static gui_XConvertSelection p_XConvertSelection;
+static gui_XFree p_XFree;
+static gui_XDisplayWidth p_XDisplayWidth;
+static gui_XDisplayHeight p_XDisplayHeight;
+static gui_XSetWMProtocols p_XSetWMProtocols;
+static gui_XLoadQueryFont p_XLoadQueryFont;
+static gui_XSetFont p_XSetFont;
+static gui_XFreeFont p_XFreeFont;
+static gui_XSetErrorHandler p_XSetErrorHandler;
+static int gui_x11_error_handler(void *dpy, void *ev) { (void)dpy; (void)ev; return 0; }
 
 static int gui_x11_load(void) {
     if (g_x11) return 1;
@@ -1142,14 +1308,207 @@ static int gui_x11_load(void) {
     GX(p_XDestroyWindow, "XDestroyWindow");
     GX(p_XFreeGC, "XFreeGC");
     GX(p_XCloseDisplay, "XCloseDisplay");
+    GX(p_XLookupString, "XLookupString");
+    GX(p_XResizeWindow, "XResizeWindow");
+    GX(p_XInternAtom, "XInternAtom");
+    GX(p_XSetSelectionOwner, "XSetSelectionOwner");
+    GX(p_XGetSelectionOwner, "XGetSelectionOwner");
+    GX(p_XChangeProperty, "XChangeProperty");
+    GX(p_XSendEvent, "XSendEvent");
+    GX(p_XGetWindowProperty, "XGetWindowProperty");
+    GX(p_XConvertSelection, "XConvertSelection");
+    GX(p_XFree, "XFree");
+    GX(p_XDisplayWidth, "XDisplayWidth");
+    GX(p_XDisplayHeight, "XDisplayHeight");
+    GX(p_XSetWMProtocols, "XSetWMProtocols");
+    GX(p_XLoadQueryFont, "XLoadQueryFont");
+    GX(p_XSetFont, "XSetFont");
+    GX(p_XFreeFont, "XFreeFont");
+    GX(p_XSetErrorHandler, "XSetErrorHandler");
 #undef GX
     if (!p_XOpenDisplay || !p_XCreateSimpleWindow || !p_XFlush || !p_XPending || !p_XNextEvent ||
         !p_XDefaultScreen || !p_XRootWindow || !p_XBlackPixel || !p_XWhitePixel ||
         !p_XSetForeground || !p_XFillRectangle || !p_XDrawString || !p_XCreateGC ||
         !p_XMapWindow || !p_XSelectInput || !p_XStoreName || !p_XDestroyWindow ||
-        !p_XFreeGC || !p_XCloseDisplay) { g_x11 = 0; return 0; }
+        !p_XFreeGC || !p_XCloseDisplay || !p_XLookupString || !p_XResizeWindow ||
+        !p_XInternAtom || !p_XSetSelectionOwner || !p_XGetSelectionOwner ||
+        !p_XChangeProperty || !p_XSendEvent || !p_XGetWindowProperty ||
+        !p_XConvertSelection || !p_XFree || !p_XDisplayWidth || !p_XDisplayHeight ||
+        !p_XSetWMProtocols || !p_XLoadQueryFont || !p_XSetFont || !p_XFreeFont) {
+        g_x11 = 0; return 0;
+    }
+    if (p_XSetErrorHandler) p_XSetErrorHandler(gui_x11_error_handler);
     g_x11 = h;
     return 1;
+}
+static int gui_x11_keycode(int ch, unsigned long ks) {
+    switch (ks) {
+        case 0xFF08: return 8;        /* BackSpace */
+        case 0xFF09: return 9;        /* Tab */
+        case 0xFF0D: case 0xFF8D: return 13; /* Return / KP_Enter */
+        case 0xFF1B: return 27;       /* Escape */
+        case 0xFFFF: return 127;      /* Delete */
+        case 0xFF51: return GUI_KEY_LEFT;
+        case 0xFF52: return GUI_KEY_UP;
+        case 0xFF53: return GUI_KEY_RIGHT;
+        case 0xFF54: return GUI_KEY_DOWN;
+        case 0xFFE1: case 0xFFE2: return GUI_KEY_SHIFT;
+        case 0xFFE3: case 0xFFE4: return GUI_KEY_CTRL;
+        case 0xFFE9: case 0xFFEA: case 0xFFE7: case 0xFFE8: return GUI_KEY_ALT;
+        case 0xFF50: return GUI_KEY_HOME;
+        case 0xFF57: return GUI_KEY_END;
+        case 0xFF55: return GUI_KEY_PGUP;
+        case 0xFF56: return GUI_KEY_PGDN;
+        default: break;
+    }
+    if (ks >= 0xFFBE && ks <= 0xFFC9) return GUI_KEY_F1 + (int)(ks - 0xFFBE);
+    if (ch >= 32 && ch < 127) return ch;
+    return (int)(ks & 0x7fffffffUL);
+}
+typedef union { unsigned long align[24]; unsigned char b[192]; } gui_XEv;
+static void gui_ev_put_int(unsigned char *p, int v) { memcpy(p, &v, sizeof(v)); }
+static void gui_ev_put_ulong(unsigned char *p, unsigned long v) { memcpy(p, &v, sizeof(v)); }
+static void gui_ev_put_ptr(unsigned char *p, void *v) { memcpy(p, &v, sizeof(v)); }
+static void gui_x11_selection_request(const unsigned char *ev) {
+    unsigned long req = *(const unsigned long *)(ev + 40);
+    unsigned long sel = *(const unsigned long *)(ev + 48);
+    unsigned long tgt = *(const unsigned long *)(ev + 56);
+    unsigned long prop = *(const unsigned long *)(ev + 64);
+    unsigned long tm = *(const unsigned long *)(ev + 72);
+    int ok = 0;
+    if (!prop) prop = tgt;
+    if (tgt == g_x_atom_targets) {
+        unsigned long atoms[2];
+        atoms[0] = g_x_atom_utf8;
+        atoms[1] = 31UL; /* XA_STRING */
+        p_XChangeProperty(g_xdpy, req, prop, g_x_atom_targets, 32, 0,
+                          (const unsigned char *)atoms, 2);
+        ok = 1;
+    } else if (tgt == g_x_atom_utf8 || tgt == 31UL || tgt == g_x_atom_text) {
+        p_XChangeProperty(g_xdpy, req, prop, tgt, 8, 0,
+                          (const unsigned char *)g_x_clip, (int)strlen(g_x_clip));
+        ok = 1;
+    }
+    gui_XEv nev;
+    memset(&nev, 0, sizeof(nev));
+    gui_ev_put_int(nev.b + 0, 31); /* SelectionNotify */
+    gui_ev_put_int(nev.b + 16, 0);
+    gui_ev_put_ptr(nev.b + 24, g_xdpy);
+    gui_ev_put_ulong(nev.b + 32, req);
+    gui_ev_put_ulong(nev.b + 40, sel);
+    gui_ev_put_ulong(nev.b + 48, tgt);
+    gui_ev_put_ulong(nev.b + 56, ok ? prop : 0);
+    gui_ev_put_ulong(nev.b + 64, tm);
+    p_XSendEvent(g_xdpy, req, 0, 0, &nev);
+    p_XFlush(g_xdpy);
+}
+static void gui_x11_handle_event(const unsigned char *ev) {
+    int type = *(const int *)ev;
+    if (type == 2 || type == 3) { /* KeyPress / KeyRelease */
+        char buf[16];
+        unsigned long ks = 0;
+        memset(buf, 0, sizeof(buf));
+        int n = p_XLookupString((void *)ev, buf, (int)sizeof(buf) - 1, &ks, 0);
+        int code = gui_x11_keycode(n > 0 ? (unsigned char)buf[0] : 0, ks);
+        if (type == 2) {
+            if (code >= 32 && code < 127 && n > 0) gui_key_char(code);
+            else if (code > 0) gui_key_press_code(code);
+        } else if (code > 0) {
+            gui_key_release(code);
+        }
+    } else if (type == 4) { /* ButtonPress */
+        int bx = *(const int *)(ev + 64), by = *(const int *)(ev + 68);
+        unsigned b = *(const unsigned *)(ev + 84);
+        gui_mouse_move(bx, by);
+        if (b >= 1 && b <= 3) gui_mouse_button((int)b, 1);
+        else if (b == 4) g_gui_wheel += 1;
+        else if (b == 5) g_gui_wheel -= 1;
+    } else if (type == 5) { /* ButtonRelease */
+        int bx = *(const int *)(ev + 64), by = *(const int *)(ev + 68);
+        unsigned b = *(const unsigned *)(ev + 84);
+        gui_mouse_move(bx, by);
+        if (b >= 1 && b <= 3) gui_mouse_button((int)b, 0);
+    } else if (type == 6) { /* MotionNotify */
+        gui_mouse_move(*(const int *)(ev + 64), *(const int *)(ev + 68));
+    } else if (type == 17) { /* DestroyNotify */
+        g_gui_closed = 1;
+        g_xwin = 0;
+    } else if (type == 22) { /* ConfigureNotify */
+        int nw = *(const int *)(ev + 56), nh = *(const int *)(ev + 60);
+        if (nw > 0 && nh > 0) {
+            g_xw = nw; g_xh = nh;
+            gui_state_size(nw, nh);
+        }
+    } else if (type == 30) { /* SelectionRequest */
+        gui_x11_selection_request(ev);
+    } else if (type == 33) { /* ClientMessage (WM_DELETE_WINDOW) */
+        unsigned long mtype = *(const unsigned long *)(ev + 40);
+        unsigned long l0 = *(const unsigned long *)(ev + 56);
+        if (mtype == g_x_atom_wmproto && l0 == g_x_atom_wmdel) g_gui_closed = 1;
+    }
+}
+static int64_t gui_x_clip_set(const char *s) {
+    if (!g_xdpy || !g_xwin) return 0;
+    rt_size_t n = strlen(s);
+    if (n >= sizeof(g_x_clip)) n = sizeof(g_x_clip) - 1;
+    memcpy(g_x_clip, s, n);
+    g_x_clip[n] = 0;
+    g_x_clip_has = 1;
+    p_XSetSelectionOwner(g_xdpy, g_x_atom_clip, g_xwin, 0);
+    p_XFlush(g_xdpy);
+    return 1;
+}
+static int64_t gui_x_clip_get(void) {
+    if (!g_xdpy || !g_xwin) return str_from_buf("", 0);
+    if (p_XGetSelectionOwner(g_xdpy, g_x_atom_clip) == g_xwin && g_x_clip_has)
+        return str_from_buf(g_x_clip, strlen(g_x_clip));
+    p_XConvertSelection(g_xdpy, g_x_atom_clip, g_x_atom_utf8, g_x_atom_prop, g_xwin, 0);
+    p_XFlush(g_xdpy);
+    for (int tries = 0; tries < 500; tries++) {
+        while (p_XPending(g_xdpy) > 0) {
+            gui_XEv ev;
+            memset(&ev, 0, sizeof(ev));
+            p_XNextEvent(g_xdpy, &ev);
+            const unsigned char *ep = ev.b;
+            if (*(const int *)ep == 31) { /* SelectionNotify */
+                unsigned long prop = *(const unsigned long *)(ep + 56);
+                if (!prop) return str_from_buf("", 0);
+                unsigned long actual = 0, nitems = 0, after = 0;
+                int fmt = 0, rc;
+                unsigned char *data = 0;
+                rc = p_XGetWindowProperty(g_xdpy, g_xwin, prop, 0, 262144, 1,
+                                          0, &actual, &fmt, &nitems, &after, &data);
+                int64_t ret = str_from_buf("", 0);
+                if (rc == 0 && data && fmt == 8 && nitems > 0)
+                    ret = str_from_buf((const char *)data, (rt_size_t)nitems);
+                if (data) p_XFree(data);
+                return ret;
+            }
+            gui_x11_handle_event(ep);
+        }
+        usleep(1000);
+    }
+    return str_from_buf("", 0);
+}
+static void *gui_x11_font(int size) {
+    if (size <= 1) return 0;
+    for (int i = 0; i < g_xfont_n; i++)
+        if (g_xfsize[i] == size) return g_xfonts[i];
+    int px = 12 * size;
+    if (px > 200) px = 200;
+    char pat[96];
+    snprintf(pat, sizeof(pat), "-misc-fixed-medium-r-normal--%d-*-*-*-*-*-*-*", px);
+    void *f = p_XLoadQueryFont(g_xdpy, pat);
+    if (!f) {
+        snprintf(pat, sizeof(pat), "-misc-fixed-*-*-*-*-%d-*-*-*-*-*-*", px);
+        f = p_XLoadQueryFont(g_xdpy, pat);
+    }
+    if (g_xfont_n < GUI_XFONT_MAX) {
+        g_xfonts[g_xfont_n] = f;
+        g_xfsize[g_xfont_n] = size;
+        g_xfont_n++;
+    }
+    return f;
 }
 #elif GUI_PLATFORM == 1
 extern void *LoadLibraryA(const char *);
@@ -1172,7 +1531,24 @@ typedef int (*gui_w_SetBkMode)(void *, int);
 typedef uint32_t (*gui_w_CreateSolidBrush)(uint32_t);
 typedef int (*gui_w_DeleteObject)(void *);
 typedef int (*gui_w_MessageBoxA)(void *, const char *, const char *, uint32_t);
-static void *g_win_user = 0, *g_win_gdi = 0, *g_whwnd = 0;
+typedef int (*gui_w_DestroyWindow)(void *);
+typedef void *(*gui_w_SetCapture)(void *);
+typedef int (*gui_w_ReleaseCapture)(void);
+typedef int (*gui_w_SetWindowTextA)(void *, const char *);
+typedef int (*gui_w_SetWindowPos)(void *, void *, int, int, int, int, uint32_t);
+typedef void *(*gui_w_CreateFontA)(int, int, int, int, int, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, const char *);
+typedef void *(*gui_w_SelectObject)(void *, void *);
+typedef int (*gui_w_OpenClipboard)(void *);
+typedef int (*gui_w_EmptyClipboard)(void);
+typedef void *(*gui_w_SetClipboardData)(uint32_t, void *);
+typedef void *(*gui_w_GetClipboardData)(uint32_t);
+typedef int (*gui_w_CloseClipboard)(void);
+typedef void *(*gui_k_GlobalAlloc)(uint32_t, unsigned long long);
+typedef void *(*gui_k_GlobalLock)(void *);
+typedef int (*gui_k_GlobalUnlock)(void *);
+typedef void *(*gui_k_GlobalFree)(void *);
+
+static void *g_win_user = 0, *g_win_gdi = 0, *g_win_kern = 0, *g_whwnd = 0;
 static int g_ww = 0, g_wh = 0;
 static gui_w_RegisterClassA p_RegisterClassA;
 static gui_w_CreateWindowExA p_CreateWindowExA;
@@ -1192,19 +1568,125 @@ static gui_w_SetBkMode p_SetBkMode;
 static gui_w_CreateSolidBrush p_CreateSolidBrush;
 static gui_w_DeleteObject p_DeleteObject;
 static gui_w_MessageBoxA p_MessageBoxA;
+static gui_w_DestroyWindow p_DestroyWindow;
+static gui_w_SetCapture p_SetCapture;
+static gui_w_ReleaseCapture p_ReleaseCapture;
+static gui_w_SetWindowTextA p_SetWindowTextA;
+static gui_w_SetWindowPos p_SetWindowPos;
+static gui_w_CreateFontA p_CreateFontA;
+static gui_w_SelectObject p_SelectObject;
+static gui_w_OpenClipboard p_OpenClipboard;
+static gui_w_EmptyClipboard p_EmptyClipboard;
+static gui_w_SetClipboardData p_SetClipboardData;
+static gui_w_GetClipboardData p_GetClipboardData;
+static gui_w_CloseClipboard p_CloseClipboard;
+static gui_k_GlobalAlloc p_GlobalAlloc;
+static gui_k_GlobalLock p_GlobalLock;
+static gui_k_GlobalUnlock p_GlobalUnlock;
+static gui_k_GlobalFree p_GlobalFree;
 
 typedef struct { uint32_t style; void *wndproc; int cbClsExtra; int cbWndExtra; void *hInstance;
                  void *hIcon; void *hCursor; void *hbrBackground; const char *menu; const char *cls; } gui_WNDCLASSA;
 typedef struct { int left, top, right, bottom; } gui_RECT;
 
+static int gui_win_keycode(uint32_t vk) {
+    if (vk >= 0x30 && vk <= 0x39) return (int)vk;   /* '0'..'9' */
+    if (vk >= 0x41 && vk <= 0x5A) return (int)vk;   /* 'A'..'Z' */
+    switch (vk) {
+        case 0x08: return 8;
+        case 0x09: return 9;
+        case 0x0D: return 13;
+        case 0x1B: return 27;
+        case 0x2E: return 127;
+        case 0x25: return GUI_KEY_LEFT;
+        case 0x26: return GUI_KEY_UP;
+        case 0x27: return GUI_KEY_RIGHT;
+        case 0x28: return GUI_KEY_DOWN;
+        case 0x10: return GUI_KEY_SHIFT;
+        case 0x11: return GUI_KEY_CTRL;
+        case 0x12: return GUI_KEY_ALT;
+        case 0x24: return GUI_KEY_HOME;
+        case 0x23: return GUI_KEY_END;
+        case 0x21: return GUI_KEY_PGUP;
+        case 0x22: return GUI_KEY_PGDN;
+        default: break;
+    }
+    if (vk >= 0x70 && vk <= 0x7B) return GUI_KEY_F1 + (int)(vk - 0x70);
+    return 0;
+}
 static long long gui_win_proc(void *hwnd, uint32_t msg, unsigned long long wp, long long lp) {
-    return p_DefWindowProcA(hwnd, msg, wp, lp);
+    if (msg == 0x0100 || msg == 0x0104) { /* WM_KEYDOWN / WM_SYSKEYDOWN */
+        int code = gui_win_keycode((uint32_t)wp);
+        if (code > 0) gui_key_press_code(code);
+        if (msg == 0x0104 && p_DefWindowProcA) return p_DefWindowProcA(hwnd, msg, wp, lp);
+        return 0;
+    }
+    if (msg == 0x0101 || msg == 0x0105) { /* WM_KEYUP / WM_SYSKEYUP */
+        int code = gui_win_keycode((uint32_t)wp);
+        if (code > 0) gui_key_release(code);
+        if (msg == 0x0105 && p_DefWindowProcA) return p_DefWindowProcA(hwnd, msg, wp, lp);
+        return 0;
+    }
+    if (msg == 0x0102) { /* WM_CHAR */
+        int ch = (int)(wp & 0xFFFF);
+        if (ch >= 32 && ch < 127) gui_key_char(ch);
+        else if (ch == 8) gui_key_press_code(8);
+        else if (ch == 13) gui_key_press_code(13);
+        return 0;
+    }
+    if (msg == 0x0200) { /* WM_MOUSEMOVE */
+        int mx = (int)(lp & 0xFFFF), my = (int)((lp >> 16) & 0xFFFF);
+        if (mx >= 32768) mx -= 65536;
+        if (my >= 32768) my -= 65536;
+        gui_mouse_move(mx, my);
+        return 0;
+    }
+    if (msg == 0x0201 || msg == 0x0204 || msg == 0x0207) { /* button down */
+        int mx = (int)(lp & 0xFFFF), my = (int)((lp >> 16) & 0xFFFF);
+        if (mx >= 32768) mx -= 65536;
+        if (my >= 32768) my -= 65536;
+        gui_mouse_move(mx, my);
+        gui_mouse_button(msg == 0x0201 ? 1 : (msg == 0x0204 ? 3 : 2), 1);
+        if (p_SetCapture) p_SetCapture(hwnd);
+        return 0;
+    }
+    if (msg == 0x0202 || msg == 0x0205 || msg == 0x0208) { /* button up */
+        int mx = (int)(lp & 0xFFFF), my = (int)((lp >> 16) & 0xFFFF);
+        if (mx >= 32768) mx -= 65536;
+        if (my >= 32768) my -= 65536;
+        gui_mouse_move(mx, my);
+        gui_mouse_button(msg == 0x0202 ? 1 : (msg == 0x0205 ? 3 : 2), 0);
+        if (p_ReleaseCapture) p_ReleaseCapture();
+        return 0;
+    }
+    if (msg == 0x020A) { /* WM_MOUSEWHEEL */
+        int d = (int)((wp >> 16) & 0xFFFF);
+        if (d >= 32768) d -= 65536;
+        if (d > 0) g_gui_wheel += (d + 119) / 120;
+        else if (d < 0) g_gui_wheel -= ((-d) + 119) / 120;
+        return 0;
+    }
+    if (msg == 0x0005) { /* WM_SIZE */
+        int nw = (int)(lp & 0xFFFF), nh = (int)((lp >> 16) & 0xFFFF);
+        if (nw > 0 && nh > 0) {
+            g_ww = nw; g_wh = nh;
+            gui_state_size(nw, nh);
+        }
+        return 0;
+    }
+    if (msg == 0x0010 || msg == 0x0002) { /* WM_CLOSE / WM_DESTROY */
+        g_gui_closed = 1;
+        return 0;
+    }
+    if (p_DefWindowProcA) return p_DefWindowProcA(hwnd, msg, wp, lp);
+    return 0;
 }
 static int gui_win_load(void) {
     if (g_win_user) return 1;
     void *u = LoadLibraryA("user32.dll");
     void *g = LoadLibraryA("gdi32.dll");
     if (!u || !g) return 0;
+    g_win_kern = LoadLibraryA("kernel32.dll");
 #define GW(var, name) *(void **)(&var) = GetProcAddress(u, name)
     GW(p_RegisterClassA, "RegisterClassA");
     GW(p_CreateWindowExA, "CreateWindowExA");
@@ -1220,19 +1702,72 @@ static int gui_win_load(void) {
     GW(p_MessageBoxA, "MessageBoxA");
     GW(p_SetTextColor, "SetTextColor");
     GW(p_SetBkMode, "SetBkMode");
+    GW(p_DestroyWindow, "DestroyWindow");
+    GW(p_SetCapture, "SetCapture");
+    GW(p_ReleaseCapture, "ReleaseCapture");
+    GW(p_SetWindowTextA, "SetWindowTextA");
+    GW(p_SetWindowPos, "SetWindowPos");
+    GW(p_OpenClipboard, "OpenClipboard");
+    GW(p_EmptyClipboard, "EmptyClipboard");
+    GW(p_SetClipboardData, "SetClipboardData");
+    GW(p_GetClipboardData, "GetClipboardData");
+    GW(p_CloseClipboard, "CloseClipboard");
 #undef GW
 #define GG(var, name) *(void **)(&var) = GetProcAddress(g, name)
     GG(p_FillRect, "FillRect");
     GG(p_TextOutA, "TextOutA");
     GG(p_CreateSolidBrush, "CreateSolidBrush");
     GG(p_DeleteObject, "DeleteObject");
+    GG(p_CreateFontA, "CreateFontA");
+    GG(p_SelectObject, "SelectObject");
 #undef GG
+    if (g_win_kern) {
+#define GK(var, name) *(void **)(&var) = GetProcAddress(g_win_kern, name)
+        GK(p_GlobalAlloc, "GlobalAlloc");
+        GK(p_GlobalLock, "GlobalLock");
+        GK(p_GlobalUnlock, "GlobalUnlock");
+        GK(p_GlobalFree, "GlobalFree");
+#undef GK
+    }
     if (!p_RegisterClassA || !p_CreateWindowExA || !p_ShowWindow || !p_UpdateWindow ||
         !p_PeekMessageA || !p_TranslateMessage || !p_DispatchMessageA || !p_DefWindowProcA ||
         !p_GetDC || !p_ReleaseDC || !p_GetClientRect || !p_FillRect || !p_TextOutA ||
-        !p_SetTextColor || !p_SetBkMode || !p_CreateSolidBrush || !p_DeleteObject || !p_MessageBoxA) return 0;
+        !p_SetTextColor || !p_SetBkMode || !p_CreateSolidBrush || !p_DeleteObject || !p_MessageBoxA ||
+        !p_DestroyWindow || !p_SetWindowTextA || !p_SetWindowPos) return 0;
     g_win_user = u; g_win_gdi = g;
     return 1;
+}
+static int64_t gui_win_clip_set(const char *s) {
+    if (!g_whwnd || !p_OpenClipboard || !p_EmptyClipboard || !p_SetClipboardData ||
+        !p_CloseClipboard || !p_GlobalAlloc || !p_GlobalLock || !p_GlobalUnlock || !p_GlobalFree) return 0;
+    rt_size_t n = strlen(s) + 1;
+    void *mem = p_GlobalAlloc(0x0002 /* GMEM_MOVEABLE */, (unsigned long long)n);
+    if (!mem) return 0;
+    void *p = p_GlobalLock(mem);
+    if (!p) { p_GlobalFree(mem); return 0; }
+    memcpy(p, s, n);
+    p_GlobalUnlock(mem);
+    if (!p_OpenClipboard(g_whwnd)) { p_GlobalFree(mem); return 0; }
+    p_EmptyClipboard();
+    if (!p_SetClipboardData(1 /* CF_TEXT */, mem)) { p_CloseClipboard(); p_GlobalFree(mem); return 0; }
+    p_CloseClipboard();
+    return 1;
+}
+static int64_t gui_win_clip_get(void) {
+    if (!g_whwnd || !p_OpenClipboard || !p_GetClipboardData || !p_CloseClipboard ||
+        !p_GlobalLock || !p_GlobalUnlock) return str_from_buf("", 0);
+    if (!p_OpenClipboard(g_whwnd)) return str_from_buf("", 0);
+    void *mem = p_GetClipboardData(1 /* CF_TEXT */);
+    int64_t ret = str_from_buf("", 0);
+    if (mem) {
+        const char *p = (const char *)p_GlobalLock(mem);
+        if (p) {
+            ret = str_from_buf(p, strlen(p));
+            p_GlobalUnlock(mem);
+        }
+    }
+    p_CloseClipboard();
+    return ret;
 }
 #endif
 
@@ -1249,9 +1784,12 @@ static gui_id (*g_mac_allocpair)(gui_id, gui_id, const char *) = 0;
 static int (*g_mac_addmethod)(gui_id, gui_id, void (*)(void), const char *) = 0;
 static void (*g_mac_regpair)(gui_id) = 0;
 static gui_id g_mac_app = 0, g_mac_win = 0, g_mac_view = 0, g_mac_mode = 0;
+static gui_id g_mac_fgkey = 0, g_mac_fontkey = 0;
 static int g_mac_w = 0, g_mac_h = 0;
-#define MAC_MAX_ITEMS 1024
-static struct { int kind; int x, y, w, h; int color; char text[128]; } g_mac_items[MAC_MAX_ITEMS];
+static int g_mac_was_visible = 0;
+static int g_mac_full = 0;
+#define MAC_MAX_ITEMS 16384
+static struct { int kind; int x, y, w, h; int color; int size; char text[128]; } g_mac_items[MAC_MAX_ITEMS];
 static int g_mac_nitems = 0;
 static int g_mac_bg = 0xffffff;
 static void mac_pump(void) {
@@ -1259,6 +1797,94 @@ static void mac_pump(void) {
     gui_id rl = ((gui_id (*)(gui_id, gui_id))g_mac_osend)(g_mac_cls("NSRunLoop"), g_mac_sel("currentRunLoop"));
     gui_id date = ((gui_id (*)(gui_id, gui_id, double))g_mac_osend)(g_mac_cls("NSDate"), g_mac_sel("dateWithTimeIntervalSinceNow:"), 0.001);
     ((long (*)(gui_id, gui_id, gui_id, gui_id))g_mac_osend)(rl, g_mac_sel("runMode:beforeDate:"), g_mac_mode, date);
+}
+static int mac_keycode(unsigned int cp) {
+    if (cp == 13 || cp == 3) return 13;
+    if (cp == 9) return 9;
+    if (cp == 27) return 27;
+    if (cp == 127) return 8;             /* Backspace */
+    if (cp == 0xF728) return 127;        /* Forward Delete */
+    switch (cp) {
+        case 0xF700: return GUI_KEY_UP;
+        case 0xF701: return GUI_KEY_DOWN;
+        case 0xF702: return GUI_KEY_LEFT;
+        case 0xF703: return GUI_KEY_RIGHT;
+        case 0xF729: return GUI_KEY_HOME;
+        case 0xF72B: return GUI_KEY_END;
+        case 0xF72C: return GUI_KEY_PGUP;
+        case 0xF72D: return GUI_KEY_PGDN;
+        default: break;
+    }
+    if (cp >= 0xF704 && cp <= 0xF70F) return GUI_KEY_F1 + (int)(cp - 0xF704);
+    if (cp >= 32 && cp < 127) return (int)cp;
+    return 0;
+}
+static void mac_process_events(void) {
+    if (!g_mac_app || !g_mac_win) return;
+    gui_id date = ((gui_id (*)(gui_id, gui_id, double))g_mac_osend)(g_mac_cls("NSDate"),
+                       g_mac_sel("dateWithTimeIntervalSinceNow:"), 0.0);
+    for (int guard = 0; guard < 128; guard++) {
+        gui_id ev = ((gui_id (*)(gui_id, gui_id, unsigned long, gui_id, gui_id, int))g_mac_osend)(
+            g_mac_app, g_mac_sel("nextEventMatchingMask:untilDate:inMode:dequeue:"),
+            ~(unsigned long)0, date, g_mac_mode, 1);
+        if (!ev) break;
+        long type = ((long (*)(gui_id, gui_id))g_mac_osend)(ev, g_mac_sel("type"));
+        if (type >= 1 && type <= 7) { /* mouse down/up/moved/dragged */
+            gui_CGPoint pt = ((gui_CGPoint (*)(gui_id, gui_id))g_mac_osend)(ev, g_mac_sel("locationInWindow"));
+            gui_mouse_move((int)pt.x, g_mac_h - (int)pt.y);
+            if (type == 1) gui_mouse_button(1, 1);
+            else if (type == 2) gui_mouse_button(1, 0);
+            else if (type == 3) gui_mouse_button(3, 1);
+            else if (type == 4) gui_mouse_button(3, 0);
+        } else if (type == 25 || type == 26) { /* other (middle) mouse */
+            gui_CGPoint pt = ((gui_CGPoint (*)(gui_id, gui_id))g_mac_osend)(ev, g_mac_sel("locationInWindow"));
+            gui_mouse_move((int)pt.x, g_mac_h - (int)pt.y);
+            gui_mouse_button(2, type == 25 ? 1 : 0);
+        } else if (type == 10 || type == 11) { /* keyDown / keyUp */
+            gui_id chars = ((gui_id (*)(gui_id, gui_id))g_mac_osend)(ev, g_mac_sel("characters"));
+            const char *u = chars ? ((const char *(*)(gui_id, gui_id))g_mac_osend)(chars, g_mac_sel("UTF8String")) : 0;
+            unsigned int cp = 0;
+            if (u) {
+                const unsigned char *q = (const unsigned char *)u;
+                if (q[0] && q[0] < 0x80) cp = q[0];
+                else if (q[0] && (q[0] & 0xE0) == 0xC0 && q[1]) cp = ((unsigned)(q[0] & 0x1F) << 6) | (q[1] & 0x3F);
+                else if (q[0] && (q[0] & 0xF0) == 0xE0 && q[1] && q[2])
+                    cp = ((unsigned)(q[0] & 0x0F) << 12) | ((unsigned)(q[1] & 0x3F) << 6) | (q[2] & 0x3F);
+            }
+            int code = mac_keycode(cp);
+            if (type == 10) {
+                if (code >= 32 && code < 127) gui_key_char(code);
+                else if (code > 0) gui_key_press_code(code);
+            } else if (code > 0) {
+                gui_key_release(code);
+            }
+        } else if (type == 12) { /* flagsChanged: modifiers */
+            unsigned long long fl = ((unsigned long long (*)(gui_id, gui_id))g_mac_osend)(ev, g_mac_sel("modifierFlags"));
+            if (fl & 0x00020000ULL) gui_key_press_code(GUI_KEY_SHIFT);
+            else gui_key_release(GUI_KEY_SHIFT);
+            if (fl & 0x00040000ULL) gui_key_press_code(GUI_KEY_CTRL);
+            else gui_key_release(GUI_KEY_CTRL);
+            if (fl & 0x00080000ULL) gui_key_press_code(GUI_KEY_ALT);
+            else gui_key_release(GUI_KEY_ALT);
+        } else if (type == 22) { /* scrollWheel */
+            double dy = ((double (*)(gui_id, gui_id))g_mac_osend)(ev, g_mac_sel("scrollingDeltaY"));
+            if (dy > 0.01) g_gui_wheel += 1;
+            else if (dy < -0.01) g_gui_wheel -= 1;
+        }
+        ((void (*)(gui_id, gui_id, gui_id))g_mac_osend)(g_mac_app, g_mac_sel("sendEvent:"), ev);
+    }
+    if (g_mac_view) {
+        gui_CGRect b = ((gui_CGRect (*)(gui_id, gui_id))g_mac_osend)(g_mac_view, g_mac_sel("bounds"));
+        if ((int)b.size.w > 0 && (int)b.size.h > 0) {
+            g_mac_w = (int)b.size.w; g_mac_h = (int)b.size.h;
+            gui_state_size(g_mac_w, g_mac_h);
+        }
+    }
+    if (g_mac_win) {
+        signed char vis = ((signed char (*)(gui_id, gui_id))g_mac_osend)(g_mac_win, g_mac_sel("isVisible"));
+        if (vis) g_mac_was_visible = 1;
+        else if (g_mac_was_visible) g_gui_closed = 1;
+    }
 }
 static void mac_view_draw(gui_id self, gui_id cmd, gui_CGRect rect) {
     (void)self; (void)cmd; (void)rect;
@@ -1280,9 +1906,22 @@ static void mac_view_draw(gui_id self, gui_id cmd, gui_CGRect rect) {
             gui_CGRect rc; rc.origin.x = x; rc.origin.y = g_mac_h - y - h; rc.size.w = w; rc.size.h = h;
             ((void (*)(gui_id, gui_id, gui_CGRect))g_mac_osend)(g_mac_cls("NSBezierPath"), g_mac_sel("fillRect:"), rc);
         } else {
+            int sz = g_mac_items[i].size > 0 ? g_mac_items[i].size : 1;
             gui_id st = ((gui_id (*)(gui_id, gui_id, const char *))g_mac_osend)(nsstr, g_mac_sel("stringWithUTF8String:"), g_mac_items[i].text);
-            gui_CGPoint pt; pt.x = x; pt.y = g_mac_h - y - 14;
-            ((void (*)(gui_id, gui_id, gui_CGPoint, gui_id))g_mac_osend)(st, g_mac_sel("drawAtPoint:withAttributes:"), pt, 0);
+            if (!st) continue;
+            double r = ((c >> 16) & 255) / 255.0, gg = ((c >> 8) & 255) / 255.0, b = (c & 255) / 255.0;
+            gui_id col = ((gui_id (*)(gui_id, gui_id, double, double, double, double))g_mac_osend)(nscolor, g_mac_sel("colorWithCalibratedRed:green:blue:alpha:"), r, gg, b, 1.0);
+            gui_id font = ((gui_id (*)(gui_id, gui_id, double))g_mac_osend)(g_mac_cls("NSFont"), g_mac_sel("systemFontOfSize:"), 12.0 * sz);
+            gui_id dict = ((gui_id (*)(gui_id, gui_id))g_mac_osend)(
+                ((gui_id (*)(gui_id, gui_id))g_mac_osend)(g_mac_cls("NSMutableDictionary"), g_mac_sel("alloc")),
+                g_mac_sel("init"));
+            if (dict && g_mac_fgkey && col)
+                ((void (*)(gui_id, gui_id, gui_id, gui_id))g_mac_osend)(dict, g_mac_sel("setObject:forKey:"), col, g_mac_fgkey);
+            if (dict && g_mac_fontkey && font)
+                ((void (*)(gui_id, gui_id, gui_id, gui_id))g_mac_osend)(dict, g_mac_sel("setObject:forKey:"), font, g_mac_fontkey);
+            gui_CGPoint pt; pt.x = x; pt.y = g_mac_h - y - 12 * sz;
+            ((void (*)(gui_id, gui_id, gui_CGPoint, gui_id))g_mac_osend)(st, g_mac_sel("drawAtPoint:withAttributes:"), pt, dict);
+            if (dict) ((void (*)(gui_id, gui_id))g_mac_osend)(dict, g_mac_sel("release"));
         }
     }
 }
@@ -1300,15 +1939,51 @@ static int gui_mac_load(void) {
     g_mac_regpair = (void (*)(gui_id))dlsym(objc, "objc_registerClassPair");
     gui_id *pm = (gui_id *)dlsym(appkit, "NSDefaultRunLoopMode");
     g_mac_mode = pm ? *pm : 0;
+    gui_id *pfn = (gui_id *)dlsym(appkit, "NSFontAttributeName");
+    gui_id *pfg = (gui_id *)dlsym(appkit, "NSForegroundColorAttributeName");
+    g_mac_fontkey = pfn ? *pfn : 0;
+    g_mac_fgkey = pfg ? *pfg : 0;
     if (!g_mac_osend || !g_mac_sel || !g_mac_cls || !g_mac_allocpair || !g_mac_addmethod || !g_mac_regpair) return 0;
     return 1;
 }
+static int64_t gui_mac_clip_set(const char *s) {
+    if (!g_mac_osend) return 0;
+    gui_id pb = ((gui_id (*)(gui_id, gui_id))g_mac_osend)(g_mac_cls("NSPasteboard"), g_mac_sel("generalPasteboard"));
+    if (!pb) return 0;
+    ((long (*)(gui_id, gui_id))g_mac_osend)(pb, g_mac_sel("clearContents"));
+    gui_id st = ((gui_id (*)(gui_id, gui_id, const char *))g_mac_osend)(g_mac_cls("NSString"), g_mac_sel("stringWithUTF8String:"), s);
+    gui_id typ = ((gui_id (*)(gui_id, gui_id, const char *))g_mac_osend)(g_mac_cls("NSString"), g_mac_sel("stringWithUTF8String:"), "public.utf8-plain-text");
+    signed char ok = ((signed char (*)(gui_id, gui_id, gui_id, gui_id))g_mac_osend)(pb, g_mac_sel("setString:forType:"), st, typ);
+    return ok ? 1 : 0;
+}
+static int64_t gui_mac_clip_get(void) {
+    if (!g_mac_osend) return str_from_buf("", 0);
+    gui_id pb = ((gui_id (*)(gui_id, gui_id))g_mac_osend)(g_mac_cls("NSPasteboard"), g_mac_sel("generalPasteboard"));
+    if (!pb) return str_from_buf("", 0);
+    gui_id typ = ((gui_id (*)(gui_id, gui_id, const char *))g_mac_osend)(g_mac_cls("NSString"), g_mac_sel("stringWithUTF8String:"), "public.utf8-plain-text");
+    gui_id st = ((gui_id (*)(gui_id, gui_id, gui_id))g_mac_osend)(pb, g_mac_sel("stringForType:"), typ);
+    if (!st) return str_from_buf("", 0);
+    const char *u = ((const char *(*)(gui_id, gui_id))g_mac_osend)(st, g_mac_sel("UTF8String"));
+    if (!u) return str_from_buf("", 0);
+    return str_from_buf(u, strlen(u));
+}
 #endif
 
+int64_t rt_gui_close(void);
 int64_t rt_gui_open(int64_t titleh, int64_t w, int64_t h) {
     const char *title = sdata(titleh);
     if (w <= 0) w = 320;
     if (h <= 0) h = 240;
+    if (w > 16384) w = 16384;
+    if (h > 16384) h = 16384;
+#if GUI_PLATFORM == 0
+    if (g_xdpy) rt_gui_close();
+#elif GUI_PLATFORM == 1
+    if (g_whwnd) rt_gui_close();
+#elif GUI_PLATFORM == 2
+    if (g_mac_win) rt_gui_close();
+#endif
+    gui_state_clear();
 #if GUI_PLATFORM == 0
     if (!gui_x11_load()) return 0;
     void *dpy = p_XOpenDisplay(0);
@@ -1319,15 +1994,31 @@ int64_t rt_gui_open(int64_t titleh, int64_t w, int64_t h) {
                                              p_XBlackPixel(dpy, scr), p_XWhitePixel(dpy, scr));
     if (!win) { p_XCloseDisplay(dpy); return 0; }
     g_xdpy = dpy; g_xwin = win; g_xw = (int)w; g_xh = (int)h;
-    p_XSelectInput(dpy, win, (long)((1L << 15) | (1L << 17) | (1L << 2))); /* Exposure | StructureNotify | KeyPress */
+    p_XSelectInput(dpy, win, (long)(1L | 2L | 4L | 8L | 64L | (1L << 15) | (1L << 17)));
     p_XStoreName(dpy, win, title);
     g_xgc = (unsigned long)(intptr_t)p_XCreateGC(dpy, win, 0, 0);
+    g_xgcf = (unsigned long)(intptr_t)p_XCreateGC(dpy, win, 0, 0);
+    g_x_atom_clip = p_XInternAtom(dpy, "CLIPBOARD", 0);
+    g_x_atom_utf8 = p_XInternAtom(dpy, "UTF8_STRING", 0);
+    g_x_atom_targets = p_XInternAtom(dpy, "TARGETS", 0);
+    g_x_atom_text = p_XInternAtom(dpy, "TEXT", 0);
+    g_x_atom_prop = p_XInternAtom(dpy, "CYAN_SELECTION", 0);
+    g_x_atom_wmproto = p_XInternAtom(dpy, "WM_PROTOCOLS", 0);
+    g_x_atom_wmdel = p_XInternAtom(dpy, "WM_DELETE_WINDOW", 0);
+    g_x_atom_state = p_XInternAtom(dpy, "_NET_WM_STATE", 0);
+    g_x_atom_full = p_XInternAtom(dpy, "_NET_WM_STATE_FULLSCREEN", 0);
+    unsigned long protos[1];
+    protos[0] = g_x_atom_wmdel;
+    p_XSetWMProtocols(dpy, win, protos, 1);
+    g_x_clip_has = 0;
+    g_x_clip[0] = 0;
+    g_xfont_n = 0;
     p_XMapWindow(dpy, win);
     p_XFlush(dpy);
+    gui_state_size((int)w, (int)h);
     return 1;
 #elif GUI_PLATFORM == 1
     if (!gui_win_load()) return 0;
-    if (g_whwnd) return 1;
     static const char *cls = "CyanWindowClass";
     gui_WNDCLASSA wc;
     memset(&wc, 0, sizeof(wc));
@@ -1341,10 +2032,15 @@ int64_t rt_gui_open(int64_t titleh, int64_t w, int64_t h) {
     g_whwnd = hw; g_ww = (int)w; g_wh = (int)h;
     p_ShowWindow(hw, 5); /* SW_SHOW */
     p_UpdateWindow(hw);
+    gui_RECT cr;
+    if (p_GetClientRect(hw, &cr)) {
+        g_ww = cr.right - cr.left;
+        g_wh = cr.bottom - cr.top;
+    }
+    gui_state_size(g_ww, g_wh);
     return 1;
 #elif GUI_PLATFORM == 2
     if (!gui_mac_load()) return 0;
-    if (g_mac_win) return 1;
     g_mac_app = ((gui_id (*)(gui_id, gui_id))g_mac_osend)(g_mac_cls("NSApplication"), g_mac_sel("sharedApplication"));
     if (!g_mac_app) return 0;
     ((int (*)(gui_id, gui_id, long))g_mac_osend)(g_mac_app, g_mac_sel("setActivationPolicy:"), 0);
@@ -1358,7 +2054,6 @@ int64_t rt_gui_open(int64_t titleh, int64_t w, int64_t h) {
     if (!vcls) vcls = g_mac_cls("CyanView");
     else {
         g_mac_addmethod(vcls, g_mac_sel("drawRect:"), (void (*)(void))mac_view_draw, "v@:{CGRect={CGPoint=dd}{CGSize=dd}}");
-        g_mac_addmethod(vcls, g_mac_sel("isFlipped"), (void (*)(void))0, "c@:");
         g_mac_regpair(vcls);
     }
     gui_id valloc = ((gui_id (*)(gui_id, gui_id))g_mac_osend)(vcls, g_mac_sel("alloc"));
@@ -1368,30 +2063,38 @@ int64_t rt_gui_open(int64_t titleh, int64_t w, int64_t h) {
     ((void (*)(gui_id, gui_id, gui_id))g_mac_osend)(g_mac_win, g_mac_sel("setTitle:"), titleo);
     ((void (*)(gui_id, gui_id, gui_id))g_mac_osend)(g_mac_win, g_mac_sel("makeKeyAndOrderFront:"), 0);
     ((void (*)(gui_id, gui_id, int))g_mac_osend)(g_mac_app, g_mac_sel("activateIgnoringOtherApps:"), 1);
-    g_mac_w = (int)w; g_mac_h = (int)h; g_mac_nitems = 0;
+    g_mac_w = (int)w; g_mac_h = (int)h; g_mac_nitems = 0; g_mac_bg = 0xffffff;
+    g_mac_was_visible = 1; g_mac_full = 0;
+    gui_state_size((int)w, (int)h);
     return 1;
 #else
-    (void)title;
+    (void)title; (void)w; (void)h;
     return 0;
 #endif
 }
 int64_t rt_gui_close(void) {
 #if GUI_PLATFORM == 0
     if (g_xdpy) {
+        for (int i = 0; i < g_xfont_n; i++)
+            if (g_xfonts[i]) p_XFreeFont(g_xdpy, g_xfonts[i]);
+        g_xfont_n = 0;
+        if (g_xgcf) p_XFreeGC(g_xdpy, (void *)(intptr_t)g_xgcf);
         if (g_xgc) p_XFreeGC(g_xdpy, (void *)(intptr_t)g_xgc);
         if (g_xwin) p_XDestroyWindow(g_xdpy, g_xwin);
         p_XCloseDisplay(g_xdpy);
     }
-    g_xdpy = 0; g_xwin = 0; g_xgc = 0;
+    g_xdpy = 0; g_xwin = 0; g_xgc = 0; g_xgcf = 0;
 #elif GUI_PLATFORM == 1
+    if (g_whwnd && p_DestroyWindow) p_DestroyWindow(g_whwnd);
     g_whwnd = 0;
 #elif GUI_PLATFORM == 2
     if (g_mac_win) {
         ((void (*)(gui_id, gui_id))g_mac_osend)(g_mac_win, g_mac_sel("orderOut:"));
         ((void (*)(gui_id, gui_id))g_mac_osend)(g_mac_win, g_mac_sel("close"));
     }
-    g_mac_win = 0; g_mac_view = 0; g_mac_nitems = 0;
+    g_mac_win = 0; g_mac_view = 0; g_mac_nitems = 0; g_mac_was_visible = 0; g_mac_full = 0;
 #endif
+    gui_state_clear();
     return 0;
 }
 int64_t rt_gui_flush(void) {
@@ -1399,7 +2102,7 @@ int64_t rt_gui_flush(void) {
     if (g_xdpy) { p_XFlush(g_xdpy); return 0; }
 #elif GUI_PLATFORM == 2
     if (g_mac_view) {
-        ((void (*)(gui_id, gui_id))g_mac_osend)(g_mac_view, g_mac_sel("setNeedsDisplay:"));
+        ((void (*)(gui_id, gui_id, int))g_mac_osend)(g_mac_view, g_mac_sel("setNeedsDisplay:"), 1);
         ((void (*)(gui_id, gui_id))g_mac_osend)(g_mac_view, g_mac_sel("displayIfNeeded"));
         mac_pump();
     }
@@ -1407,37 +2110,34 @@ int64_t rt_gui_flush(void) {
     return 0;
 }
 int64_t rt_gui_poll(void) {
+    gui_frame_reset();
 #if GUI_PLATFORM == 0
     if (!g_xdpy) return 0;
-    int closed = 0;
     while (p_XPending(g_xdpy) > 0) {
-        char ev[256];
-        memset(ev, 0, sizeof(ev));
-        p_XNextEvent(g_xdpy, ev);
-        int type = *(int *)ev;
-        if (type == 17) closed = 1; /* DestroyNotify */
+        gui_XEv ev;
+        memset(&ev, 0, sizeof(ev));
+        p_XNextEvent(g_xdpy, &ev);
+        gui_x11_handle_event(ev.b);
     }
-    return closed;
+    return g_gui_closed ? 1 : 0;
 #elif GUI_PLATFORM == 1
     if (!g_whwnd) return 0;
-    int closed = 0;
     unsigned char msg[96];
     while (p_PeekMessageA(msg, 0, 0, 0, 1 /* PM_REMOVE */)) {
-        uint32_t m = *(uint32_t *)(msg + 8);
-        if (m == 0x0010 || m == 0x0002) closed = 1; /* WM_CLOSE / WM_DESTROY */
         p_TranslateMessage(msg);
         p_DispatchMessageA(msg);
     }
-    return closed;
+    return g_gui_closed ? 1 : 0;
 #elif GUI_PLATFORM == 2
     if (!g_mac_win) return 0;
-    mac_pump();
-    return 0;
+    mac_process_events();
+    return g_gui_closed ? 1 : 0;
 #else
     return 0;
 #endif
 }
 static int64_t gui_fill(int x, int y, int w, int h, int64_t color) {
+    if (w <= 0 || h <= 0) return 0;
 #if GUI_PLATFORM == 0
     if (!g_xdpy || !g_xwin) return 0;
     p_XSetForeground(g_xdpy, (void *)(intptr_t)g_xgc, (unsigned long)color);
@@ -1449,8 +2149,10 @@ static int64_t gui_fill(int x, int y, int w, int h, int64_t color) {
     if (!dc) return 0;
     gui_RECT r; r.left = x; r.top = y; r.right = x + w; r.bottom = y + h;
     void *br = (void *)(intptr_t)p_CreateSolidBrush((uint32_t)color);
-    p_FillRect(dc, &r, br);
-    p_DeleteObject(br);
+    if (br) {
+        p_FillRect(dc, &r, br);
+        p_DeleteObject(br);
+    }
     p_ReleaseDC(g_whwnd, dc);
     return 0;
 #elif GUI_PLATFORM == 2
@@ -1459,6 +2161,7 @@ static int64_t gui_fill(int x, int y, int w, int h, int64_t color) {
         int i = g_mac_nitems++;
         g_mac_items[i].kind = 0; g_mac_items[i].x = x; g_mac_items[i].y = y;
         g_mac_items[i].w = w; g_mac_items[i].h = h; g_mac_items[i].color = (int)color;
+        g_mac_items[i].size = 1;
     }
     return 0;
 #else
@@ -1467,39 +2170,42 @@ static int64_t gui_fill(int x, int y, int w, int h, int64_t color) {
 #endif
 }
 int64_t rt_gui_clear(int64_t color) {
-#if GUI_PLATFORM == 0
-    if (!g_xdpy) return 0;
-    return gui_fill(0, 0, g_xw, g_xh, color);
-#elif GUI_PLATFORM == 1
-    if (!g_whwnd) return 0;
-    void *dc = p_GetDC(g_whwnd);
-    if (!dc) return 0;
-    gui_RECT r; r.left = 0; r.top = 0; r.right = g_ww; r.bottom = g_wh;
-    p_GetClientRect(g_whwnd, &r);
-    void *br = (void *)(intptr_t)p_CreateSolidBrush((uint32_t)color);
-    p_FillRect(dc, &r, br);
-    p_DeleteObject(br);
-    p_ReleaseDC(g_whwnd, dc);
-    return 0;
+    if (!g_gui_w && !g_gui_h) return 0;
+#if GUI_PLATFORM == 1
+    if (g_whwnd) {
+        void *dc = p_GetDC(g_whwnd);
+        if (dc) {
+            gui_RECT r; r.left = 0; r.top = 0; r.right = g_ww; r.bottom = g_wh;
+            p_GetClientRect(g_whwnd, &r);
+            void *br = (void *)(intptr_t)p_CreateSolidBrush((uint32_t)color);
+            if (br) {
+                p_FillRect(dc, &r, br);
+                p_DeleteObject(br);
+            }
+            p_ReleaseDC(g_whwnd, dc);
+        }
+    }
 #elif GUI_PLATFORM == 2
-    if (!g_mac_win) return 0;
-    g_mac_bg = (int)color;
-    g_mac_nitems = 0;
-    return 0;
+    if (g_mac_win) {
+        g_mac_bg = (int)color;
+        g_mac_nitems = 0;
+    }
 #else
-    (void)color;
-    return 0;
+    gui_fill(0, 0, g_xw, g_xh, color);
 #endif
+    return 0;
 }
 int64_t rt_gui_rect(int64_t x, int64_t y, int64_t w, int64_t h, int64_t color) {
     return gui_fill((int)x, (int)y, (int)w, (int)h, color);
 }
 int64_t rt_gui_text(int64_t x, int64_t y, int64_t sh, int64_t color) {
     const char *s = sdata(sh);
+    int len = (int)s_len(sh);
+    (void)len;
 #if GUI_PLATFORM == 0
     if (!g_xdpy || !g_xwin) return 0;
     p_XSetForeground(g_xdpy, (void *)(intptr_t)g_xgc, (unsigned long)color);
-    p_XDrawString(g_xdpy, g_xwin, (void *)(intptr_t)g_xgc, (int)x, (int)y, s, (int)strlen(s));
+    p_XDrawString(g_xdpy, g_xwin, (void *)(intptr_t)g_xgc, (int)x, (int)y + 12, s, len);
     return 0;
 #elif GUI_PLATFORM == 1
     if (!g_whwnd) return 0;
@@ -1507,7 +2213,7 @@ int64_t rt_gui_text(int64_t x, int64_t y, int64_t sh, int64_t color) {
     if (!dc) return 0;
     p_SetBkMode(dc, 1 /* TRANSPARENT */);
     p_SetTextColor(dc, (uint32_t)color);
-    p_TextOutA(dc, (int)x, (int)y, s, (int)strlen(s));
+    p_TextOutA(dc, (int)x, (int)y, s, len);
     p_ReleaseDC(g_whwnd, dc);
     return 0;
 #elif GUI_PLATFORM == 2
@@ -1515,13 +2221,64 @@ int64_t rt_gui_text(int64_t x, int64_t y, int64_t sh, int64_t color) {
     if (g_mac_nitems < MAC_MAX_ITEMS) {
         int i = g_mac_nitems++;
         g_mac_items[i].kind = 1; g_mac_items[i].x = (int)x; g_mac_items[i].y = (int)y;
-        g_mac_items[i].color = (int)color;
+        g_mac_items[i].color = (int)color; g_mac_items[i].size = 1;
         long n = (long)strlen(s); if (n >= (long)sizeof(g_mac_items[i].text)) n = (long)sizeof(g_mac_items[i].text) - 1;
         memcpy(g_mac_items[i].text, s, (rt_size_t)n); g_mac_items[i].text[n] = 0;
     }
     return 0;
 #else
     (void)x; (void)y; (void)s; (void)color;
+    return 0;
+#endif
+}
+int64_t rt_gui_text_ex(int64_t x, int64_t y, int64_t sh, int64_t color, int64_t size) {
+    if (size < 1) size = 1;
+    if (size > 32) size = 32;
+    if (size == 1) return rt_gui_text(x, y, sh, color);
+    const char *s = sdata(sh);
+    int len = (int)s_len(sh);
+    (void)len;
+#if GUI_PLATFORM == 0
+    if (!g_xdpy || !g_xwin) return 0;
+    void *font = gui_x11_font((int)size);
+    if (font && g_xgcf) {
+        unsigned long fid = *(unsigned long *)((char *)font + 8);
+        p_XSetFont(g_xdpy, (void *)(intptr_t)g_xgcf, fid);
+        p_XSetForeground(g_xdpy, (void *)(intptr_t)g_xgcf, (unsigned long)color);
+        p_XDrawString(g_xdpy, g_xwin, (void *)(intptr_t)g_xgcf, (int)x, (int)y + 12 * (int)size, s, len);
+        return 0;
+    }
+    return rt_gui_text(x, y, sh, color);
+#elif GUI_PLATFORM == 1
+    if (!g_whwnd) return 0;
+    void *dc = p_GetDC(g_whwnd);
+    if (!dc) return 0;
+    p_SetBkMode(dc, 1 /* TRANSPARENT */);
+    p_SetTextColor(dc, (uint32_t)color);
+    void *font = 0;
+    if (p_CreateFontA && p_SelectObject)
+        font = p_CreateFontA(-(int)(12 * size), 0, 0, 0, 400, 0, 0, 0, 0, 0, 0, 0, 0, "Arial");
+    void *old = 0;
+    if (font) old = p_SelectObject(dc, font);
+    p_TextOutA(dc, (int)x, (int)y, s, len);
+    if (font) {
+        if (old && p_SelectObject) p_SelectObject(dc, old);
+        p_DeleteObject(font);
+    }
+    p_ReleaseDC(g_whwnd, dc);
+    return 0;
+#elif GUI_PLATFORM == 2
+    if (!g_mac_win) return 0;
+    if (g_mac_nitems < MAC_MAX_ITEMS) {
+        int i = g_mac_nitems++;
+        g_mac_items[i].kind = 1; g_mac_items[i].x = (int)x; g_mac_items[i].y = (int)y;
+        g_mac_items[i].color = (int)color; g_mac_items[i].size = (int)size;
+        long n = (long)strlen(s); if (n >= (long)sizeof(g_mac_items[i].text)) n = (long)sizeof(g_mac_items[i].text) - 1;
+        memcpy(g_mac_items[i].text, s, (rt_size_t)n); g_mac_items[i].text[n] = 0;
+    }
+    return 0;
+#else
+    (void)x; (void)y; (void)s; (void)color; (void)size;
     return 0;
 #endif
 }
@@ -1573,6 +2330,359 @@ int64_t rt_gui_alert(int64_t titleh, int64_t msgh) {
     (void)title; (void)msg;
     return 0;
 #endif
+}
+
+
+/* ---------------- GUI v2.11.0: primitives, input, clipboard, widgets ---------------- */
+static int gui_iabs(int v) {
+    if (v < 0) {
+        if (v == (-2147483647 - 1)) return 2147483647;
+        return -v;
+    }
+    return v;
+}
+
+int64_t rt_gui_pixel(int64_t x, int64_t y, int64_t color) {
+    return gui_fill((int)x, (int)y, 1, 1, color);
+}
+int64_t rt_gui_rect_line(int64_t x, int64_t y, int64_t w, int64_t h, int64_t color) {
+    if (w <= 0 || h <= 0) return 0;
+    gui_fill((int)x, (int)y, (int)w, 1, color);
+    gui_fill((int)x, (int)(y + h - 1), (int)w, 1, color);
+    gui_fill((int)x, (int)y, 1, (int)h, color);
+    gui_fill((int)(x + w - 1), (int)y, 1, (int)h, color);
+    return 0;
+}
+int64_t rt_gui_line(int64_t x1, int64_t y1, int64_t x2, int64_t y2, int64_t color) {
+    int x0 = (int)x1, y0 = (int)y1, xe = (int)x2, ye = (int)y2;
+    if (y0 == ye) {
+        int lx = x0 < xe ? x0 : xe;
+        return gui_fill(lx, y0, gui_iabs(xe - x0) + 1, 1, color);
+    }
+    if (x0 == xe)
+        return gui_fill(x0, y0 < ye ? y0 : ye, 1, gui_iabs(ye - y0) + 1, color);
+    int dx = gui_iabs(xe - x0), sx = x0 < xe ? 1 : -1;
+    int dy = -gui_iabs(ye - y0), sy = y0 < ye ? 1 : -1;
+    int err = dx + dy;
+    for (;;) {
+        gui_fill(x0, y0, 1, 1, color);
+        if (x0 == xe && y0 == ye) break;
+        int e2 = 2 * err;
+        if (e2 >= dy) { err += dy; x0 += sx; }
+        if (e2 <= dx) { err += dx; y0 += sy; }
+    }
+    return 0;
+}
+int64_t rt_gui_circle(int64_t cx, int64_t cy, int64_t r, int64_t color) {
+    int64_t rr = r < 0 ? -r : r;
+    if (rr > 16384) rr = 16384;
+    int rad = (int)rr;
+    if (rad == 0) return gui_fill((int)cx, (int)cy, 1, 1, color);
+    for (int dy = -rad; dy <= rad; dy++) {
+        int64_t rem = (int64_t)rad * rad - (int64_t)dy * dy;
+        if (rem < 0) rem = 0;
+        int dx = (int)rt_isqrt(rem);
+        gui_fill((int)cx - dx, (int)cy + dy, 2 * dx + 1, 1, color);
+    }
+    return 0;
+}
+int64_t rt_gui_circle_line(int64_t cx, int64_t cy, int64_t r, int64_t color) {
+    int64_t rr = r < 0 ? -r : r;
+    if (rr > 16384) rr = 16384;
+    int rad = (int)rr;
+    int x = rad, y = 0, err = 1 - rad;
+    while (x >= y) {
+        gui_fill((int)cx + x, (int)cy + y, 1, 1, color);
+        gui_fill((int)cx + y, (int)cy + x, 1, 1, color);
+        gui_fill((int)cx - y, (int)cy + x, 1, 1, color);
+        gui_fill((int)cx - x, (int)cy + y, 1, 1, color);
+        gui_fill((int)cx - x, (int)cy - y, 1, 1, color);
+        gui_fill((int)cx - y, (int)cy - x, 1, 1, color);
+        gui_fill((int)cx + y, (int)cy - x, 1, 1, color);
+        gui_fill((int)cx + x, (int)cy - y, 1, 1, color);
+        y++;
+        if (err < 0) err += 2 * y + 1;
+        else { x--; err += 2 * (y - x) + 1; }
+    }
+    return 0;
+}
+int64_t rt_gui_triangle(int64_t x1, int64_t y1, int64_t x2, int64_t y2,
+                        int64_t x3, int64_t y3, int64_t color) {
+    int ax = (int)x1, ay = (int)y1, bx = (int)x2, by = (int)y2, cx = (int)x3, cy = (int)y3;
+    int t;
+    if (ay > by) { t = ax; ax = bx; bx = t; t = ay; ay = by; by = t; }
+    if (by > cy) { t = bx; bx = cx; cx = t; t = by; by = cy; cy = t; }
+    if (ay > by) { t = ax; ax = bx; bx = t; t = ay; ay = by; by = t; }
+    if (cy == ay) {
+        int lx = ax < bx ? ax : bx;
+        if (cx < lx) lx = cx;
+        int hx = ax > bx ? ax : bx;
+        if (cx > hx) hx = cx;
+        return gui_fill(lx, ay, hx - lx + 1, 1, color);
+    }
+    for (int y = ay; y <= cy; y++) {
+        double xa = (double)ax + (double)(cx - ax) * (double)(y - ay) / (double)(cy - ay);
+        double xb;
+        if (y < by) {
+            if (by == ay) xb = (double)bx;
+            else xb = (double)ax + (double)(bx - ax) * (double)(y - ay) / (double)(by - ay);
+        } else {
+            if (cy == by) xb = (double)bx;
+            else xb = (double)bx + (double)(cx - bx) * (double)(y - by) / (double)(cy - by);
+        }
+        int l = (int)(xa + 0.5), rr = (int)(xb + 0.5);
+        if (l > rr) { int tt = l; l = rr; rr = tt; }
+        gui_fill(l, y, rr - l + 1, 1, color);
+    }
+    return 0;
+}
+int64_t rt_gui_ellipse(int64_t cx, int64_t cy, int64_t rx, int64_t ry, int64_t color) {
+    int64_t rrx = rx < 0 ? -rx : rx, rry = ry < 0 ? -ry : ry;
+    if (rrx > 16384) rrx = 16384;
+    if (rry > 16384) rry = 16384;
+    int arx = (int)rrx, ary = (int)rry;
+    if (ary == 0) return gui_fill((int)cx - arx, (int)cy, 2 * arx + 1, 1, color);
+    if (arx == 0) return gui_fill((int)cx, (int)cy - ary, 1, 2 * ary + 1, color);
+    int64_t ry2 = (int64_t)ary * ary;
+    for (int dy = -ary; dy <= ary; dy++) {
+        int64_t rem = ry2 - (int64_t)dy * dy;
+        if (rem < 0) rem = 0;
+        int dx = (int)rt_isqrt(rem * (int64_t)arx * arx / ry2);
+        gui_fill((int)cx - dx, (int)cy + dy, 2 * dx + 1, 1, color);
+    }
+    return 0;
+}
+int64_t rt_gui_ellipse_line(int64_t cx, int64_t cy, int64_t rx, int64_t ry, int64_t color) {
+    int64_t rrx = rx < 0 ? -rx : rx, rry = ry < 0 ? -ry : ry;
+    if (rrx > 16384) rrx = 16384;
+    if (rry > 16384) rry = 16384;
+    int arx = (int)rrx, ary = (int)rry;
+    if (ary == 0) return gui_fill((int)cx - arx, (int)cy, 2 * arx + 1, 1, color);
+    if (arx == 0) return gui_fill((int)cx, (int)cy - ary, 1, 2 * ary + 1, color);
+    int64_t ry2 = (int64_t)ary * ary, rx2 = (int64_t)arx * arx;
+    for (int dy = -ary; dy <= ary; dy++) {
+        int64_t rem = ry2 - (int64_t)dy * dy;
+        if (rem < 0) rem = 0;
+        int dx = (int)rt_isqrt(rem * rx2 / ry2);
+        gui_fill((int)cx + dx, (int)cy + dy, 1, 1, color);
+        gui_fill((int)cx - dx, (int)cy + dy, 1, 1, color);
+    }
+    for (int dx = -arx; dx <= arx; dx++) {
+        int64_t rem = rx2 - (int64_t)dx * dx;
+        if (rem < 0) rem = 0;
+        int dy = (int)rt_isqrt(rem * ry2 / rx2);
+        gui_fill((int)cx + dx, (int)cy + dy, 1, 1, color);
+        gui_fill((int)cx + dx, (int)cy - dy, 1, 1, color);
+    }
+    return 0;
+}
+int64_t rt_gui_text_height(int64_t size) {
+    if (size < 1) size = 1;
+    if (size > 32) size = 32;
+    return 12 * size;
+}
+int64_t rt_gui_text_width(int64_t sh, int64_t size) {
+    if (size < 1) size = 1;
+    if (size > 32) size = 32;
+    return s_len(sh) * 6 * size;
+}
+int64_t rt_gui_width(void) { return g_gui_w; }
+int64_t rt_gui_height(void) { return g_gui_h; }
+int64_t rt_gui_set_title(int64_t sh) {
+    const char *s = sdata(sh);
+#if GUI_PLATFORM == 0
+    if (!g_xdpy || !g_xwin) return 0;
+    p_XStoreName(g_xdpy, g_xwin, s);
+    p_XFlush(g_xdpy);
+#elif GUI_PLATFORM == 1
+    if (!g_whwnd || !p_SetWindowTextA) return 0;
+    p_SetWindowTextA(g_whwnd, s);
+#elif GUI_PLATFORM == 2
+    if (!g_mac_win) return 0;
+    gui_id titleo = ((gui_id (*)(gui_id, gui_id, const char *))g_mac_osend)(
+        g_mac_cls("NSString"), g_mac_sel("stringWithUTF8String:"), s);
+    ((void (*)(gui_id, gui_id, gui_id))g_mac_osend)(g_mac_win, g_mac_sel("setTitle:"), titleo);
+#else
+    (void)s;
+#endif
+    return 0;
+}
+int64_t rt_gui_set_size(int64_t w, int64_t h) {
+    if (w < 1) w = 1;
+    if (h < 1) h = 1;
+    if (w > 16384) w = 16384;
+    if (h > 16384) h = 16384;
+#if GUI_PLATFORM == 0
+    if (!g_xdpy || !g_xwin) return 0;
+    p_XResizeWindow(g_xdpy, g_xwin, (unsigned)w, (unsigned)h);
+    p_XFlush(g_xdpy);
+    g_xw = (int)w; g_xh = (int)h;
+#elif GUI_PLATFORM == 1
+    if (!g_whwnd) return 0;
+    if (p_SetWindowPos)
+        p_SetWindowPos(g_whwnd, 0, 0, 0, (int)w, (int)h, 0x0006u /* NOMOVE|NOZORDER */);
+    g_ww = (int)w; g_wh = (int)h;
+#elif GUI_PLATFORM == 2
+    if (!g_mac_win) return 0;
+    gui_CGSize sz; sz.w = (double)w; sz.h = (double)h;
+    ((void (*)(gui_id, gui_id, gui_CGSize))g_mac_osend)(g_mac_win, g_mac_sel("setContentSize:"), sz);
+    g_mac_w = (int)w; g_mac_h = (int)h;
+#endif
+    gui_state_size((int)w, (int)h);
+    return 0;
+}
+int64_t rt_gui_mouse_x(void) { return g_gui_mx; }
+int64_t rt_gui_mouse_y(void) { return g_gui_my; }
+int64_t rt_gui_mouse_down(int64_t b) {
+    return (b >= 1 && b <= 3) ? (int64_t)g_gui_mdown[b] : 0;
+}
+int64_t rt_gui_mouse_pressed(int64_t b) {
+    return (b >= 1 && b <= 3) ? (int64_t)g_gui_mpressed[b] : 0;
+}
+int64_t rt_gui_mouse_released(int64_t b) {
+    return (b >= 1 && b <= 3) ? (int64_t)g_gui_mreleased[b] : 0;
+}
+int64_t rt_gui_mouse_wheel(void) { return g_gui_wheel; }
+int64_t rt_gui_key(void) { return g_gui_key_last; }
+int64_t rt_gui_key_pressed(int64_t code) {
+    return (code > 0 && code < GUI_KEY_MAX) ? (int64_t)g_gui_keyp[code] : 0;
+}
+int64_t rt_gui_key_down(int64_t code) {
+    return (code > 0 && code < GUI_KEY_MAX) ? (int64_t)g_gui_keyd[code] : 0;
+}
+int64_t rt_gui_clipboard_set(int64_t sh) {
+    const char *s = sdata(sh);
+#if GUI_PLATFORM == 0
+    return gui_x_clip_set(s);
+#elif GUI_PLATFORM == 1
+    return gui_win_clip_set(s);
+#elif GUI_PLATFORM == 2
+    return gui_mac_clip_set(s);
+#else
+    (void)s;
+    return 0;
+#endif
+}
+int64_t rt_gui_clipboard_get(void) {
+#if GUI_PLATFORM == 0
+    return gui_x_clip_get();
+#elif GUI_PLATFORM == 1
+    return gui_win_clip_get();
+#elif GUI_PLATFORM == 2
+    return gui_mac_clip_get();
+#else
+    return str_from_buf("", 0);
+#endif
+}
+int64_t rt_gui_fullscreen(int64_t on) {
+    int want = on ? 1 : 0;
+#if GUI_PLATFORM == 0
+    if (!g_xdpy || !g_xwin) return 0;
+    if (!g_x_atom_state || !g_x_atom_full) { gui_state_size(g_xw, g_xh); return 0; }
+    gui_XEv ev;
+    memset(&ev, 0, sizeof(ev));
+    gui_ev_put_int(ev.b + 0, 33); /* ClientMessage */
+    gui_ev_put_int(ev.b + 16, 1); /* send_event */
+    gui_ev_put_ptr(ev.b + 24, g_xdpy);
+    gui_ev_put_ulong(ev.b + 32, g_xwin);
+    gui_ev_put_ulong(ev.b + 40, g_x_atom_state);
+    gui_ev_put_int(ev.b + 48, 32);
+    gui_ev_put_ulong(ev.b + 56, (unsigned long)want);
+    gui_ev_put_ulong(ev.b + 64, g_x_atom_full);
+    unsigned long root = p_XRootWindow(g_xdpy, p_XDefaultScreen(g_xdpy));
+    p_XSendEvent(g_xdpy, root, 0, 0x180000L, &ev);
+    p_XFlush(g_xdpy);
+#elif GUI_PLATFORM == 1
+    if (g_whwnd && p_ShowWindow) p_ShowWindow(g_whwnd, want ? 3 : 9); /* SW_MAXIMIZE / SW_RESTORE */
+#elif GUI_PLATFORM == 2
+    if (g_mac_win) {
+        if (want != g_mac_full) {
+            ((void (*)(gui_id, gui_id))g_mac_osend)(g_mac_win, g_mac_sel("toggleFullScreen:"));
+            g_mac_full = want;
+        }
+    }
+#else
+    (void)want;
+#endif
+    return 0;
+}
+int64_t rt_gui_button(int64_t x, int64_t y, int64_t w, int64_t h, int64_t label) {
+    int inside = g_gui_mx >= x && g_gui_mx < x + w && g_gui_my >= y && g_gui_my < y + h;
+    int down = g_gui_mdown[1] && inside;
+    int64_t bg = down ? 0x2f3542 : (inside ? 0x4b5563 : 0x3a3f4b);
+    rt_gui_rect(x, y, w, h, bg);
+    rt_gui_rect_line(x, y, w, h, inside ? 0x9ca3af : 0x6b7280);
+    int tw = (int)(s_len(label) * 6);
+    rt_gui_text_ex(x + (w - tw) / 2, y + (h - 12) / 2, label, 0xffffff, 1);
+    return (g_gui_mpressed[1] && inside) ? 1 : 0;
+}
+int64_t rt_gui_checkbox(int64_t x, int64_t y, int64_t label, int64_t checked) {
+    int on = checked ? 1 : 0;
+    int lw = (int)(s_len(label) * 6);
+    int inside = g_gui_mx >= x && g_gui_mx < x + 22 + lw && g_gui_my >= y && g_gui_my < y + 16;
+    rt_gui_rect(x, y, 16, 16, inside ? 0x4b5563 : 0x2f3542);
+    rt_gui_rect_line(x, y, 16, 16, 0x9ca3af);
+    if (on) rt_gui_rect(x + 4, y + 4, 8, 8, 0x60a5fa);
+    rt_gui_text_ex(x + 22, y + 2, label, 0xffffff, 1);
+    if (g_gui_mpressed[1] && inside) on = !on;
+    return on;
+}
+int64_t rt_gui_slider(int64_t x, int64_t y, int64_t w, int64_t value, int64_t maxval) {
+    if (maxval <= 0 || w <= 0) return value;
+    int v = (int)value;
+    if (v < 0) v = 0;
+    if (v > maxval) v = (int)maxval;
+    int inside = g_gui_mx >= x && g_gui_mx < x + w && g_gui_my >= y - 8 && g_gui_my < y + 24;
+    rt_gui_rect(x, y + 7, w, 4, 0x4b5563);
+    if ((g_gui_mdown[1] || g_gui_mpressed[1]) && inside) {
+        int nx = g_gui_mx - (int)x;
+        if (nx < 0) nx = 0;
+        if (nx > (int)w) nx = (int)w;
+        v = (int)((long long)nx * maxval / w);
+    }
+    int kx = (int)(x + (long long)v * w / maxval);
+    rt_gui_rect(kx - 4, y, 8, 18, inside ? 0x93c5fd : 0x60a5fa);
+    return v;
+}
+int64_t rt_gui_input(int64_t x, int64_t y, int64_t w, int64_t h, int64_t texth) {
+    const char *s = sdata(texth);
+    rt_size_t sl = strlen(s);
+    if (sl >= sizeof(g_gui_input_buf)) sl = sizeof(g_gui_input_buf) - 1;
+    memcpy(g_gui_input_buf, s, sl);
+    g_gui_input_buf[sl] = 0;
+    int inside = g_gui_mx >= x && g_gui_mx < x + w && g_gui_my >= y && g_gui_my < y + h;
+    if (g_gui_mpressed[1]) g_gui_active_input = inside ? 1 : 0;
+    int changed = 0;
+    if (g_gui_active_input) {
+        for (int i = 0; i < g_gui_typed_n; i++) {
+            char ch = g_gui_typed[i];
+            if (ch >= 32 && ch < 127) {
+                rt_size_t len = strlen(g_gui_input_buf);
+                if (len + 1 < sizeof(g_gui_input_buf)) {
+                    g_gui_input_buf[len] = ch;
+                    g_gui_input_buf[len + 1] = 0;
+                    changed = 1;
+                }
+            }
+        }
+        if (g_gui_keyp[8]) {
+            rt_size_t len = strlen(g_gui_input_buf);
+            if (len > 0) {
+                g_gui_input_buf[len - 1] = 0;
+                changed = 1;
+            }
+        }
+    }
+    rt_gui_rect(x, y, w, h, 0x1f2430);
+    rt_gui_rect_line(x, y, w, h, g_gui_active_input ? 0x60a5fa : 0x4b5563);
+    int64_t cur = str_from_buf(g_gui_input_buf, strlen(g_gui_input_buf));
+    rt_gui_text_ex(x + 6, y + (h - 12) / 2, cur, 0xffffff, 1);
+    if (g_gui_active_input) {
+        int64_t cxp = x + 6 + (int64_t)strlen(g_gui_input_buf) * 6;
+        rt_gui_rect(cxp, y + (h - 12) / 2, 2, 12, 0x60a5fa);
+    }
+    if (changed) return str_from_buf(g_gui_input_buf, strlen(g_gui_input_buf));
+    return texth;
 }
 
 /* format(): compiler builds a list of (tag, value) pairs (tag 1=int, 2=string,
@@ -1926,6 +3036,37 @@ int64_t cyanrt_native(int idx, const int64_t *a, int argc) {
     case NAT_GUI_TEXT: return rt_gui_text(a[0], a[1], a[2], a[3]);
     case NAT_GUI_FLUSH: return rt_gui_flush();
     case NAT_GUI_ALERT: return rt_gui_alert(a[0], a[1]);
+    case NAT_GUI_PIXEL: return rt_gui_pixel(a[0], a[1], a[2]);
+    case NAT_GUI_RECT_LINE: return rt_gui_rect_line(a[0], a[1], a[2], a[3], a[4]);
+    case NAT_GUI_LINE: return rt_gui_line(a[0], a[1], a[2], a[3], a[4]);
+    case NAT_GUI_CIRCLE: return rt_gui_circle(a[0], a[1], a[2], a[3]);
+    case NAT_GUI_CIRCLE_LINE: return rt_gui_circle_line(a[0], a[1], a[2], a[3]);
+    case NAT_GUI_TRIANGLE: return rt_gui_triangle(a[0], a[1], a[2], a[3], a[4], a[5], a[6]);
+    case NAT_GUI_TEXT_EX: return rt_gui_text_ex(a[0], a[1], a[2], a[3], a[4]);
+    case NAT_GUI_TEXT_WIDTH: return rt_gui_text_width(a[0], a[1]);
+    case NAT_GUI_WIDTH: return rt_gui_width();
+    case NAT_GUI_HEIGHT: return rt_gui_height();
+    case NAT_GUI_SET_TITLE: return rt_gui_set_title(a[0]);
+    case NAT_GUI_SET_SIZE: return rt_gui_set_size(a[0], a[1]);
+    case NAT_GUI_MOUSE_X: return rt_gui_mouse_x();
+    case NAT_GUI_MOUSE_Y: return rt_gui_mouse_y();
+    case NAT_GUI_MOUSE_DOWN: return rt_gui_mouse_down(a[0]);
+    case NAT_GUI_MOUSE_PRESSED: return rt_gui_mouse_pressed(a[0]);
+    case NAT_GUI_MOUSE_RELEASED: return rt_gui_mouse_released(a[0]);
+    case NAT_GUI_MOUSE_WHEEL: return rt_gui_mouse_wheel();
+    case NAT_GUI_KEY: return rt_gui_key();
+    case NAT_GUI_KEY_PRESSED: return rt_gui_key_pressed(a[0]);
+    case NAT_GUI_KEY_DOWN: return rt_gui_key_down(a[0]);
+    case NAT_GUI_CLIPBOARD_SET: return rt_gui_clipboard_set(a[0]);
+    case NAT_GUI_CLIPBOARD_GET: return rt_gui_clipboard_get();
+    case NAT_GUI_BUTTON: return rt_gui_button(a[0], a[1], a[2], a[3], a[4]);
+    case NAT_GUI_CHECKBOX: return rt_gui_checkbox(a[0], a[1], a[2], a[3]);
+    case NAT_GUI_SLIDER: return rt_gui_slider(a[0], a[1], a[2], a[3], a[4]);
+    case NAT_GUI_INPUT: return rt_gui_input(a[0], a[1], a[2], a[3], a[4]);
+    case NAT_GUI_FULLSCREEN: return rt_gui_fullscreen(a[0]);
+    case NAT_GUI_ELLIPSE: return rt_gui_ellipse(a[0], a[1], a[2], a[3], a[4]);
+    case NAT_GUI_ELLIPSE_LINE: return rt_gui_ellipse_line(a[0], a[1], a[2], a[3], a[4]);
+    case NAT_GUI_TEXT_HEIGHT: return rt_gui_text_height(a[0]);
     case NAT_ERR_DIE: return rt_err_die();
     case NAT_FORMAT: return rt_format(a[0], a[1]);
     case NAT_STR_SET: return rt_str_set(a[0], a[1], a[2]);

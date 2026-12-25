@@ -1,4 +1,4 @@
-# Cyan 字节码规范（CYB v12）
+# Cyan 字节码规范（CYB v13）
 
 Cyan 程序以 `.cyb` 文件分发，由 `cyanvm`（解释器 / JIT）执行，或由 `cyanaot` 翻译为原生可执行文件。
 本文档描述文件格式、指令集与运行时 ABI —— 它们共同构成 `1.0` 版的稳定接口。
@@ -21,7 +21,7 @@ Cyan 程序以 `.cyb` 文件分发，由 `cyanvm`（解释器 / JIT）执行，�
 ```
 偏移  大小  内容
 0     4     魔数 "CYAN"
-4     2     版本 = 3
+4     2     版本 = 13
 6     2     标志 = 0
 8     4     常量池数 nconst
 12    4     函数数 nfunc
@@ -35,7 +35,7 @@ Cyan 程序以 `.cyb` 文件分发，由 `cyanvm`（解释器 / JIT）执行，�
                [u32 nlines][u32 pc][u32 line] × nlines   （v2 行号表：pc 升序）
 ```
 
-加载器（`bytecode.c`）的校验：文件 ≥ 24 字节、魔数为 `CYAN`、版本为 3、`nconst/nfunc ≤ 100000`、
+加载器（`bytecode.c`）的校验：文件 ≥ 24 字节、魔数为 `CYAN`、版本为 13、`nconst/nfunc ≤ 100000`、
 `nglob ≤ 1000000`、`code_len ≤ 16 MiB`、`nlines ≤ code_len + 1`、entry 在范围内；任何越界都返回错误而不是崩溃。
 `cyanas` 生成的字节码行号表为空（`nlines = 0`）。运行时 trap 用行号表把当前 `pc` 映射为源码行号。
 
@@ -208,7 +208,7 @@ Cyan 程序以 `.cyb` 文件分发，由 `cyanvm`（解释器 / JIT）执行，�
 | 88 | `ffi_from_cstr` | 1 | string |
 | 89 | `ffi_free` | 1 | 0 |
 | 90 | `ffi_call_i32` | 7 | int（函数返回 32 位 int，符号扩展） |
-| 91 | `gui_open` | 3 | int（1 成功 / 0 无显示或不支持） |
+| 91 | `gui_open` | 3 | int（1 成功 / 0 无显示或未打开） |
 | 92 | `gui_close` | 0 | 0 |
 | 93 | `gui_poll` | 0 | int（1=窗口被关闭） |
 | 94 | `gui_clear` | 1 | 0 |
@@ -228,8 +228,37 @@ Cyan 程序以 `.cyb` 文件分发，由 `cyanvm`（解释器 / JIT）执行，�
 | 108 | `map_len` | 1 | int |
 | 109 | `map_keys` | 1 | list（字符串句柄） |
 | 110 | `map_clear` | 1 | 0 |
+| 111 | `gui_pixel` | 3 | 0 |
+| 112 | `gui_rect_line` | 5 | 0 |
+| 113 | `gui_line` | 5 | 0 |
+| 114 | `gui_circle` | 4 | 0（填充圆） |
+| 115 | `gui_circle_line` | 4 | 0 |
+| 116 | `gui_triangle` | 7 | 0 |
+| 117 | `gui_text_ex` | 5 | 0（字号倍率 1–32） |
+| 118 | `gui_text_width` | 2 | int（字节宽度估算 `len * 6 * size`） |
+| 119 | `gui_width` / 120 `gui_height` | 0 | int（客户区尺寸） |
+| 121 | `gui_set_title` | 1 | 0 |
+| 122 | `gui_set_size` | 2 | 0 |
+| 123 | `gui_mouse_x` / 124 `gui_mouse_y` | 0 | int |
+| 125 | `gui_mouse_down` | 1 | int（1 左键 / 2 中键 / 3 右键） |
+| 126 | `gui_mouse_pressed` | 1 | int（本帧按下） |
+| 127 | `gui_mouse_released` | 1 | int（本帧释放） |
+| 128 | `gui_mouse_wheel` | 0 | int（本帧滚轮增量） |
+| 129 | `gui_key` | 0 | int（本帧最后输入字符） |
+| 130 | `gui_key_pressed` | 1 | int（本帧按下） |
+| 131 | `gui_key_down` | 1 | int（当前按住） |
+| 132 | `gui_clipboard_set` | 1 | int（1/0） |
+| 133 | `gui_clipboard_get` | 0 | string |
+| 134 | `gui_button` | 5 | int（本帧点击返回 1） |
+| 135 | `gui_checkbox` | 4 | int（新勾选状态） |
+| 136 | `gui_slider` | 5 | int（新值） |
+| 137 | `gui_input` | 5 | string（编辑后的文本） |
+| 138 | `gui_fullscreen` | 1 | 0 |
+| 139 | `gui_ellipse` | 5 | 0（填充椭圆） |
+| 140 | `gui_ellipse_line` | 5 | 0 |
+| 141 | `gui_text_height` | 1 | int（`12 * size`） |
 
-参数个数由 `cyanrt_argc[111]`（`NAT_COUNT`）给出，解释器、JIT 与 AOT 读取同一张表。
+参数个数由 `cyanrt_argc[142]`（`NAT_COUNT`）给出，解释器、JIT 与 AOT 读取同一张表。
 调用约定：参数在栈上按从左到右排列（最左参数在栈较低处），返回值由运行时压栈。
 
 ## 5. 函数调用约定
@@ -255,7 +284,7 @@ Cyan 程序以 `.cyb` 文件分发，由 `cyanvm`（解释器 / JIT）执行，�
 
 ## 6. 版本与兼容性
 
-- 魔数 `CYAN` + 版本 12 的文件由 2.7 及之后所有工具互认（v2 增加行号表，v3 增加结构体/指针指令，v12 增加间接调用 `calli`；原生辅助表扩到 111 项：50–63 浮点 / 64–78 list / 79–82 错误 / 83 struct 复制 / 84–90 FFI / 91–98 GUI / 99 err_die / 100 format / 101 str_set / 102 ffi_invoke / 103–110 map）；
+- 魔数 `CYAN` + 版本 13 的文件由 2.11 及之后所有工具互认（v2 增加行号表，v3 增加结构体/指针指令，v12 增加间接调用 `calli`，v13 扩展 GUI 原生函数表；原生辅助表扩到 142 项：50–63 浮点 / 64–78 list / 79–82 错误 / 83 struct 复制 / 84–90 FFI / 91–98 GUI 基础 / 99 err_die / 100 format / 101 str_set / 102 ffi_invoke / 103–110 map / 111–141 GUI 绘制·事件·剪贴板·控件）；
   旧版本文件会被以 `unsupported version N` 拒绝。
 - 新增指令或改变原生函数编号需要提升版本号。
 - 前身 AetherRT 的 `AEBC` 字节码与本规范不兼容（加载器会明确拒绝）。

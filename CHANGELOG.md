@@ -1,5 +1,18 @@
 # Changelog
 
+## v2.11.0
+
+补齐 GUI 全部能力：从基础的窗口/矩形/文本扩展为完整的单窗口即时模式 GUI 工具集，三平台后端同步实现并保持 VM / JIT / AOT 逐字节一致。
+
+- **绘制原语**：`gui_pixel`、`gui_rect_line`、`gui_line`（Bresenham）、`gui_circle`/`gui_circle_line`（中点圆）、`gui_ellipse`/`gui_ellipse_line`、`gui_triangle`（扫描线填充）；全部复用统一的像素填充路径，在 X11 / Win32 GDI / Cocoa 显示列表上表现一致。
+- **文本度量与字号**：`gui_text_ex(x, y, str, color, size)` 支持 1–32 倍字号（X11 加载像素字号核心字体、Windows `CreateFontA`、macOS `NSFont systemFontOfSize:`），配套 `gui_text_width` 与 `gui_text_height` 做布局；文本坐标统一为左上角锚点。
+- **输入事件**：`gui_mouse_x/y`、`gui_mouse_down/pressed/released(1|2|3)`、`gui_mouse_wheel`；`gui_key`（本帧字符）、`gui_key_pressed(code)`、`gui_key_down(code)`，统一键码覆盖 ASCII、Backspace/Tab/Enter/Esc/Delete、方向键、Shift/Ctrl/Alt、Home/End/PageUp/PageDown 与 F1–F12。X11 使用 `XLookupString` + 完整事件掩码，Windows 在窗口过程处理 `WM_KEY*/WM_CHAR/WM_MOUSE*/WM_MOUSEWHEEL/WM_SIZE`，macOS 通过 `NSEvent` 轮询并回送 `sendEvent:`。
+- **窗口控制**：`gui_width`/`gui_height`（随 `ConfigureNotify`/`WM_SIZE`/视图 bounds 实时更新）、`gui_set_title`、`gui_set_size`、`gui_fullscreen`（X11 EWMH `_NET_WM_STATE_FULLSCREEN`、Windows 最大化/还原、macOS `toggleFullScreen:`）；X11 注册 `WM_DELETE_WINDOW` 协议并安装错误处理器，窗口销毁后绘制安全空操作。
+- **剪贴板**：`gui_clipboard_set` / `gui_clipboard_get`——X11 实现 `CLIPBOARD` 选区所有权、`SelectionRequest` 应答与 `SelectionNotify` 同步读取（支持 UTF8_STRING/XA_STRING/TARGETS），Windows 使用 `OpenClipboard/SetClipboardData/GetClipboardData`，macOS 使用 `NSPasteboard`。
+- **基础控件**：`gui_button`、`gui_checkbox`、`gui_slider`、`gui_input`，全部无状态即时模式（由调用方保存状态），内置悬停/按下视觉与文本居中；`gui_input` 支持点击聚焦、字符追加、Backspace 编辑与光标显示。
+- **平台修复**：macOS `setNeedsDisplay:` 补齐 BOOL 实参、移除空 IMP 的 `isFlipped` 方法并为文字补齐前景色/字体属性；Windows `gui_close` 真正调用 `DestroyWindow`；X11 文本与 Windows/macOS 统一左上角锚点。
+- 新增 `tests/cases/gui_full.cy`（无显示环境下覆盖全部新增函数，三后端一致），总测试 104 项全过；`docs/language.md §5.3`、`docs/bytecode.md`（CYB v13 / NAT 142 项）、`README.md`、`examples/gui_demo.cy` 同步更新。
+
 ## v2.10.0
 
 补齐豆包 28 项清单最后两项（multiret、generic），清单 10 项缺口全部关闭。

@@ -119,7 +119,40 @@ enum {
     NAT_MAP_LEN = 108,    /* map_len(m) -> size */
     NAT_MAP_KEYS = 109,   /* map_keys(m) -> list of string handles */
     NAT_MAP_CLEAR = 110,  /* map_clear(m) -> 0 */
-    NAT_COUNT = 111
+    /* v2.11.0: full immediate-mode GUI surface (drawing primitives, input
+     * events, window control, clipboard and basic widgets). */
+    NAT_GUI_PIXEL = 111,          /* gui_pixel(x, y, color) -> 0 */
+    NAT_GUI_RECT_LINE = 112,      /* gui_rect_line(x, y, w, h, color) -> 0 */
+    NAT_GUI_LINE = 113,           /* gui_line(x1, y1, x2, y2, color) -> 0 */
+    NAT_GUI_CIRCLE = 114,         /* gui_circle(cx, cy, r, color) -> 0 (filled) */
+    NAT_GUI_CIRCLE_LINE = 115,    /* gui_circle_line(cx, cy, r, color) -> 0 */
+    NAT_GUI_TRIANGLE = 116,       /* gui_triangle(x1,y1,x2,y2,x3,y3,color) -> 0 */
+    NAT_GUI_TEXT_EX = 117,        /* gui_text_ex(x, y, str, color, size) -> 0 */
+    NAT_GUI_TEXT_WIDTH = 118,     /* gui_text_width(str, size) -> int */
+    NAT_GUI_WIDTH = 119,          /* gui_width() -> int */
+    NAT_GUI_HEIGHT = 120,         /* gui_height() -> int */
+    NAT_GUI_SET_TITLE = 121,      /* gui_set_title(str) -> 0 */
+    NAT_GUI_SET_SIZE = 122,       /* gui_set_size(w, h) -> 0 */
+    NAT_GUI_MOUSE_X = 123,        /* gui_mouse_x() -> int */
+    NAT_GUI_MOUSE_Y = 124,        /* gui_mouse_y() -> int */
+    NAT_GUI_MOUSE_DOWN = 125,     /* gui_mouse_down(button) -> 1/0 */
+    NAT_GUI_MOUSE_PRESSED = 126,  /* gui_mouse_pressed(button) -> 1/0 */
+    NAT_GUI_MOUSE_RELEASED = 127, /* gui_mouse_released(button) -> 1/0 */
+    NAT_GUI_MOUSE_WHEEL = 128,    /* gui_mouse_wheel() -> int (this frame) */
+    NAT_GUI_KEY = 129,            /* gui_key() -> int (last char typed this frame) */
+    NAT_GUI_KEY_PRESSED = 130,    /* gui_key_pressed(code) -> 1/0 */
+    NAT_GUI_KEY_DOWN = 131,       /* gui_key_down(code) -> 1/0 */
+    NAT_GUI_CLIPBOARD_SET = 132,  /* gui_clipboard_set(str) -> 1/0 */
+    NAT_GUI_CLIPBOARD_GET = 133,  /* gui_clipboard_get() -> string */
+    NAT_GUI_BUTTON = 134,         /* gui_button(x, y, w, h, label) -> 1/0 */
+    NAT_GUI_CHECKBOX = 135,       /* gui_checkbox(x, y, label, checked) -> int */
+    NAT_GUI_SLIDER = 136,         /* gui_slider(x, y, w, value, maxval) -> int */
+    NAT_GUI_INPUT = 137,          /* gui_input(x, y, w, h, text) -> string */
+    NAT_GUI_FULLSCREEN = 138,     /* gui_fullscreen(on) -> 0 */
+    NAT_GUI_ELLIPSE = 139,        /* gui_ellipse(cx, cy, rx, ry, color) -> 0 (filled) */
+    NAT_GUI_ELLIPSE_LINE = 140,   /* gui_ellipse_line(cx, cy, rx, ry, color) -> 0 */
+    NAT_GUI_TEXT_HEIGHT = 141,    /* gui_text_height(size) -> int */
+    NAT_COUNT = 142
 };
 
 /* Arity of each native, indexed by NAT_*. */
