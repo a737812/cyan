@@ -46,10 +46,11 @@ static int aot_inst_size(uint8_t op) {
  * function can reach (0 on success, -1 if the bytecode is malformed).  The
  * generated C uses an exactly-sized `st[]` array, so deeply nested
  * expressions can never smash the stack (the old fixed st[512] could). */
-static int aot_stack_max(const CybProgram *p, uint32_t fi, int *max_out) {
+static int aot_stack_analyze(const CybProgram *p, uint32_t fi, int *max_out, int **depth_out) {
     const CybFunc *fn = &p->funcs[fi];
     const uint8_t *c = fn->code;
     uint32_t n = fn->code_len;
+    if (depth_out) *depth_out = 0;
     if (!n) { *max_out = 0; return 0; }
     int *d = (int *)malloc(((size_t)n + 1) * sizeof(int));
     uint32_t cap = (size_t)n * 4 + 64;
@@ -136,10 +137,14 @@ static int aot_stack_max(const CybProgram *p, uint32_t fi, int *max_out) {
             }
         }
     }
-    free(d); free(q);
-    if (!ok) return -1;
+    free(q);
+    if (!ok) { free(d); return -1; }
     *max_out = maxd;
+    if (depth_out) *depth_out = d; else free(d);
     return 0;
+}
+static int aot_stack_max(const CybProgram *p, uint32_t fi, int *max_out) {
+    return aot_stack_analyze(p, fi, max_out, 0);
 }
 
 /* Emit assignments recording this trap site (function / bytecode pc / source line). */
@@ -163,6 +168,10 @@ static uint32_t aot_line_of(const CybFunc *fn, uint32_t pc) {
     return ln;
 }
 
+/* Generate the body of one function.  The operand stack is promoted to
+ * statically-indexed C slots S[0..smax-1] (each bytecode pc has a statically
+ * known stack depth), so the C compiler's SRA/register allocator turns the
+ * whole virtual stack into machine registers — no st[sp++] traffic. */
 static int gen_func(FILE *o, CybProgram *p, uint32_t fi, const char *srcname, int dbg) {
     CybFunc *fn = &p->funcs[fi];
     const uint8_t *c = fn->code;
@@ -170,18 +179,35 @@ static int gen_func(FILE *o, CybProgram *p, uint32_t fi, const char *srcname, in
     int nl = fn->nlocals > fn->nparams ? fn->nlocals : fn->nparams;
     if (nl < 1) nl = 1;
     int smax = 0;
-    if (aot_stack_max(p, fi, &smax) < 0) {
+    int *sd = 0;
+    if (aot_stack_analyze(p, fi, &smax, &sd) < 0) {
         fprintf(stderr, "cyanaot: malformed operand stack in function %s\n", fn->name);
+        free(sd);
         return -1;
     }
-    int stsz = smax + 16;
-    fprintf(o, "static i64 fnbody_%u(const i64 *p) {\n", fi);
-    fprintf(o, "  i64 lv[%d]; i64 st[%d]; int sp = 0; (void)p; (void)lv; (void)st; (void)sp;\n", nl, stsz);
-    for (int i = 0; i < fn->nparams; i++) fprintf(o, "  lv[%d] = p[%d];\n", i, i);
+    int ssz = smax > 0 ? smax : 1;
+    fprintf(o, "static i64 fnbody_%u(", fi);
+    if (fn->nparams == 0) fprintf(o, "void");
+    for (int i = 0; i < fn->nparams; i++) fprintf(o, "%si64 p%d", i ? ", " : "", i);
+    fprintf(o, ") {\n");
+    fprintf(o, "  if (__cyan_depth >= __CYAN_MAX_DEPTH) { cyanrt_trap_func = ");
+    emit_cstr(o, fn->name);
+    fprintf(o, "; cyanrt_trap_pc = -1; cyanrt_trap_line = -1; cyanrt_trap(\"stack overflow (recursion too deep)\"); }\n  __cyan_depth++;\n");
+    fprintf(o, "  i64 lv[%d]; i64 S[%d]; (void)lv; (void)S;\n", nl, ssz);
+    for (int i = 0; i < fn->nparams; i++) fprintf(o, "  lv[%d] = p%d;\n", i, i);
     fprintf(o, "L%u_0: ;\n", fi);
     uint32_t dbg_last_ln = 0;
     while (pc < n) {
         uint32_t at = pc;
+        int dep = sd[at];
+        if (dep < 0) {
+            /* unreachable code: keep the label, skip the instruction */
+            int isz = aot_inst_size(c[at]);
+            if (at + (uint32_t)isz > n) { fprintf(stderr, "cyanaot: truncated instruction\n"); free(sd); return -1; }
+            pc = at + (uint32_t)isz;
+            fprintf(o, "L%u_%u: ;\n", fi, pc);
+            continue;
+        }
         if (dbg && fn->nlines) {
             uint32_t ln = aot_line_of(fn, at);
             if (ln && ln != dbg_last_ln) { fprintf(o, "#line %u \"%s\"\n", ln, srcname); dbg_last_ln = ln; }
@@ -190,85 +216,84 @@ static int gen_func(FILE *o, CybProgram *p, uint32_t fi, const char *srcname, in
         switch (op) {
         case OP_NOP: fprintf(o, "  ;\n"); break;
         case OP_PUSH:
-            if (pc + 4 > n) { fprintf(stderr, "cyanaot: truncated push\n"); return -1; }
-            fprintf(o, "  st[sp++] = %lldLL;\n", (long long)rd_i32(c + pc)); pc += 4; break;
+            if (pc + 4 > n) { fprintf(stderr, "cyanaot: truncated push\n"); free(sd); return -1; }
+            fprintf(o, "  S[%d] = %lldLL;\n", dep, (long long)rd_i32(c + pc)); pc += 4; break;
         case OP_PUSHS: {
-            if (pc + 4 > n) { fprintf(stderr, "cyanaot: truncated pushs\n"); return -1; }
+            if (pc + 4 > n) { fprintf(stderr, "cyanaot: truncated pushs\n"); free(sd); return -1; }
             uint32_t idx = rd_u32(c + pc); pc += 4;
-            if (idx >= p->nconst) { fprintf(stderr, "cyanaot: bad const idx\n"); return -1; }
-            fprintf(o, "  st[sp++] = (i64)(long)K[%u];\n", idx); break;
+            if (idx >= p->nconst) { fprintf(stderr, "cyanaot: bad const idx\n"); free(sd); return -1; }
+            fprintf(o, "  S[%d] = (i64)(long)K[%u];\n", dep, idx); break;
         }
         case OP_LOAD:
-            if (pc + 2 > n) { fprintf(stderr, "cyanaot: truncated load\n"); return -1; }
-            fprintf(o, "  st[sp++] = lv[%u];\n", rd_u16(c + pc)); pc += 2; break;
+            if (pc + 2 > n) { fprintf(stderr, "cyanaot: truncated load\n"); free(sd); return -1; }
+            fprintf(o, "  S[%d] = lv[%u];\n", dep, rd_u16(c + pc)); pc += 2; break;
         case OP_STORE:
-            if (pc + 2 > n) { fprintf(stderr, "cyanaot: truncated store\n"); return -1; }
-            fprintf(o, "  lv[%u] = st[--sp];\n", rd_u16(c + pc)); pc += 2; break;
+            if (pc + 2 > n) { fprintf(stderr, "cyanaot: truncated store\n"); free(sd); return -1; }
+            fprintf(o, "  lv[%u] = S[%d];\n", rd_u16(c + pc), dep - 1); pc += 2; break;
         case OP_GLOAD:
-            if (pc + 4 > n) { fprintf(stderr, "cyanaot: truncated gload\n"); return -1; }
-            fprintf(o, "  st[sp++] = G[%u];\n", rd_u32(c + pc)); pc += 4; break;
+            if (pc + 4 > n) { fprintf(stderr, "cyanaot: truncated gload\n"); free(sd); return -1; }
+            fprintf(o, "  S[%d] = G[%u];\n", dep, rd_u32(c + pc)); pc += 4; break;
         case OP_GSTORE:
-            if (pc + 4 > n) { fprintf(stderr, "cyanaot: truncated gstore\n"); return -1; }
-            fprintf(o, "  G[%u] = st[--sp];\n", rd_u32(c + pc)); pc += 4; break;
-        case OP_POP: fprintf(o, "  sp--;\n"); break;
-        case OP_DUP: fprintf(o, "  st[sp] = st[sp-1]; sp++;\n"); break;
-        case OP_ADD: fprintf(o, "  { i64 b = st[--sp]; st[sp-1] = (i64)((u64)st[sp-1] + (u64)b); }\n"); break;
-        case OP_SUB: fprintf(o, "  { i64 b = st[--sp]; st[sp-1] = (i64)((u64)st[sp-1] - (u64)b); }\n"); break;
-        case OP_MUL: fprintf(o, "  { i64 b = st[--sp]; st[sp-1] = (i64)((u64)st[sp-1] * (u64)b); }\n"); break;
+            if (pc + 4 > n) { fprintf(stderr, "cyanaot: truncated gstore\n"); free(sd); return -1; }
+            fprintf(o, "  G[%u] = S[%d];\n", rd_u32(c + pc), dep - 1); pc += 4; break;
+        case OP_POP: fprintf(o, "  ;\n"); break;
+        case OP_DUP: fprintf(o, "  S[%d] = S[%d];\n", dep, dep - 1); break;
+        case OP_ADD: fprintf(o, "  S[%d] = (i64)((u64)S[%d] + (u64)S[%d]);\n", dep - 2, dep - 2, dep - 1); break;
+        case OP_SUB: fprintf(o, "  S[%d] = (i64)((u64)S[%d] - (u64)S[%d]);\n", dep - 2, dep - 2, dep - 1); break;
+        case OP_MUL: fprintf(o, "  S[%d] = (i64)((u64)S[%d] * (u64)S[%d]);\n", dep - 2, dep - 2, dep - 1); break;
         case OP_DIV:
         case OP_MOD:
-            fprintf(o, "  { i64 b = st[--sp], a = st[sp-1]; if (!b) { ");
+            fprintf(o, "  { i64 b = S[%d], a = S[%d]; if (!b) { ", dep - 1, dep - 2);
             emit_trapset(o, fn, at);
-            if (op == OP_DIV) fprintf(o, "; cyanrt_trap(\"division by zero\"); } st[sp-1] = (b == -1) ? (i64)(-(u64)a) : a / b; }\n");
-            else fprintf(o, "; cyanrt_trap(\"modulo by zero\"); } st[sp-1] = (b == -1) ? 0 : a %% b; }\n");
+            if (op == OP_DIV) fprintf(o, "; cyanrt_trap(\"division by zero\"); } S[%d] = (b == -1) ? (i64)(-(u64)a) : a / b; }\n", dep - 2);
+            else fprintf(o, "; cyanrt_trap(\"modulo by zero\"); } S[%d] = (b == -1) ? 0 : a %% b; }\n", dep - 2);
             break;
-        case OP_NEG: fprintf(o, "  st[sp-1] = (i64)(-(u64)st[sp-1]);\n"); break;
-        case OP_BAND: fprintf(o, "  { i64 b = st[--sp]; st[sp-1] &= b; }\n"); break;
-        case OP_BOR: fprintf(o, "  { i64 b = st[--sp]; st[sp-1] |= b; }\n"); break;
-        case OP_BNOT: fprintf(o, "  st[sp-1] = ~st[sp-1];\n"); break;
-        case OP_BXOR: fprintf(o, "  { i64 b = st[--sp]; st[sp-1] ^= b; }\n"); break;
-        case OP_SHL: fprintf(o, "  { i64 b = st[--sp]; st[sp-1] = (i64)((u64)st[sp-1] << ((u64)b & 63)); }\n"); break;
-        case OP_SHR: fprintf(o, "  { i64 b = st[--sp]; st[sp-1] >>= ((u64)b & 63); }\n"); break;
+        case OP_NEG: fprintf(o, "  S[%d] = (i64)(-(u64)S[%d]);\n", dep - 1, dep - 1); break;
+        case OP_BAND: fprintf(o, "  S[%d] &= S[%d];\n", dep - 2, dep - 1); break;
+        case OP_BOR: fprintf(o, "  S[%d] |= S[%d];\n", dep - 2, dep - 1); break;
+        case OP_BNOT: fprintf(o, "  S[%d] = ~S[%d];\n", dep - 1, dep - 1); break;
+        case OP_BXOR: fprintf(o, "  S[%d] ^= S[%d];\n", dep - 2, dep - 1); break;
+        case OP_SHL: fprintf(o, "  S[%d] = (i64)((u64)S[%d] << ((u64)S[%d] & 63));\n", dep - 2, dep - 2, dep - 1); break;
+        case OP_SHR: fprintf(o, "  S[%d] >>= ((u64)S[%d] & 63);\n", dep - 2, dep - 1); break;
         case OP_EQ: case OP_NE: case OP_LT: case OP_LE: case OP_GT: case OP_GE: {
             const char *sym = op == OP_EQ ? "==" : op == OP_NE ? "!=" : op == OP_LT ? "<" : op == OP_LE ? "<=" : op == OP_GT ? ">" : ">=";
-            fprintf(o, "  { i64 b = st[--sp]; st[sp-1] = (st[sp-1] %s b) ? 1 : 0; }\n", sym); break;
+            fprintf(o, "  S[%d] = (S[%d] %s S[%d]) ? 1 : 0;\n", dep - 2, dep - 2, sym, dep - 1); break;
         }
-        case OP_LNOT: fprintf(o, "  st[sp-1] = !st[sp-1];\n"); break;
+        case OP_LNOT: fprintf(o, "  S[%d] = !S[%d];\n", dep - 1, dep - 1); break;
         case OP_JMP: case OP_JZ: case OP_JNZ: {
-            if (pc + 4 > n) { fprintf(stderr, "cyanaot: truncated jump\n"); return -1; }
+            if (pc + 4 > n) { fprintf(stderr, "cyanaot: truncated jump\n"); free(sd); return -1; }
             int32_t rel = rd_i32(c + pc); pc += 4;
             int64_t tgt = (int64_t)pc + rel;
-            if (tgt < 0 || tgt > (int64_t)n) { fprintf(stderr, "cyanaot: jump target out of range\n"); return -1; }
+            if (tgt < 0 || tgt > (int64_t)n) { fprintf(stderr, "cyanaot: jump target out of range\n"); free(sd); return -1; }
             if (op == OP_JMP) fprintf(o, "  goto L%u_%lld;\n", fi, (long long)tgt);
-            else if (op == OP_JZ) fprintf(o, "  if (!st[--sp]) goto L%u_%lld;\n", fi, (long long)tgt);
-            else fprintf(o, "  if (st[--sp]) goto L%u_%lld;\n", fi, (long long)tgt);
+            else if (op == OP_JZ) fprintf(o, "  if (!S[%d]) goto L%u_%lld;\n", dep - 1, fi, (long long)tgt);
+            else fprintf(o, "  if (S[%d]) goto L%u_%lld;\n", dep - 1, fi, (long long)tgt);
             break;
         }
         case OP_CALL: {
-            if (pc + 4 > n) { fprintf(stderr, "cyanaot: truncated call\n"); return -1; }
+            if (pc + 4 > n) { fprintf(stderr, "cyanaot: truncated call\n"); free(sd); return -1; }
             uint32_t tf = rd_u32(c + pc); pc += 4;
-            if (tf >= p->nfunc) { fprintf(stderr, "cyanaot: bad call target\n"); return -1; }
+            if (tf >= p->nfunc) { fprintf(stderr, "cyanaot: bad call target\n"); free(sd); return -1; }
             int ac = p->funcs[tf].nparams;
-            fprintf(o, "  { i64 _r = fn_%u(&st[sp - %d]); sp -= %d; st[sp++] = _r; }\n", tf, ac, ac);
+            fprintf(o, "  S[%d] = fnbody_%u(", dep - ac, tf);
+            for (int k = 0; k < ac; k++) fprintf(o, "%sS[%d]", k ? ", " : "", dep - ac + k);
+            fprintf(o, ");\n");
             break;
         }
         case OP_CALLN: {
-            if (pc + 4 > n) { fprintf(stderr, "cyanaot: truncated calln\n"); return -1; }
+            if (pc + 4 > n) { fprintf(stderr, "cyanaot: truncated calln\n"); free(sd); return -1; }
             uint32_t ni = rd_u32(c + pc); pc += 4;
-            if (ni >= NAT_COUNT) { fprintf(stderr, "cyanaot: bad native index\n"); return -1; }
+            if (ni >= NAT_COUNT) { fprintf(stderr, "cyanaot: bad native index\n"); free(sd); return -1; }
             int ac = cyanrt_argc[ni];
-            /* Float arithmetic/comparisons are pure value ops: emit them inline as
-             * C double operations so the C compiler turns them into SSE/NEON
-             * instructions instead of a cross-unit cyanrt_native() call. */
             if (ni >= NAT_FADD && ni <= NAT_FNE) {
                 if (ni <= NAT_FDIV) {
                     const char *opstr = " + ";
                     if (ni == NAT_FSUB) opstr = " - ";
                     else if (ni == NAT_FMUL) opstr = " * ";
                     else if (ni == NAT_FDIV) opstr = " / ";
-                    fprintf(o, "  { i64 b = st[--sp]; double _a = cyan_d_from(st[sp-1]), _b = cyan_d_from(b); st[sp-1] = cyan_d_to(_a%s_b); }\n", opstr);
+                    fprintf(o, "  { double _a = cyan_d_from(S[%d]), _b = cyan_d_from(S[%d]); S[%d] = cyan_d_to(_a%s_b); }\n", dep - 2, dep - 1, dep - 2, opstr);
                 } else if (ni == NAT_FNEG) {
-                    fprintf(o, "  st[sp-1] = cyan_d_to(-cyan_d_from(st[sp-1]));\n");
+                    fprintf(o, "  S[%d] = cyan_d_to(-cyan_d_from(S[%d]));\n", dep - 1, dep - 1);
                 } else {
                     const char *opstr = " < ";
                     if (ni == NAT_FLE) opstr = " <= ";
@@ -276,63 +301,76 @@ static int gen_func(FILE *o, CybProgram *p, uint32_t fi, const char *srcname, in
                     else if (ni == NAT_FGE) opstr = " >= ";
                     else if (ni == NAT_FEQ) opstr = " == ";
                     else if (ni == NAT_FNE) opstr = " != ";
-                    fprintf(o, "  { i64 b = st[--sp]; double _a = cyan_d_from(st[sp-1]), _b = cyan_d_from(b); st[sp-1] = (_a%s_b) ? 1 : 0; }\n", opstr);
+                    fprintf(o, "  { double _a = cyan_d_from(S[%d]), _b = cyan_d_from(S[%d]); S[%d] = (_a%s_b) ? 1 : 0; }\n", dep - 2, dep - 1, dep - 2, opstr);
                 }
                 break;
             }
             if (ni == NAT_TO_DOUBLE) {
-                fprintf(o, "  st[sp-1] = cyan_d_to((double)st[sp-1]);\n");
+                fprintf(o, "  S[%d] = cyan_d_to((double)S[%d]);\n", dep - 1, dep - 1);
                 break;
             }
             if (ni == NAT_DOUBLE_TO_INT) {
-                fprintf(o, "  st[sp-1] = (i64)cyan_d_from(st[sp-1]);\n");
+                fprintf(o, "  S[%d] = (i64)cyan_d_from(S[%d]);\n", dep - 1, dep - 1);
                 break;
             }
             fprintf(o, "  { ");
             emit_trapset(o, fn, at);
-            fprintf(o, "; i64 _r = cyanrt_native(%u, &st[sp - %d], %d); sp -= %d; st[sp++] = _r; if (cyanrt_gc_pending_flag) cyanrt_gc_poll(); }\n", ni, ac, ac, ac);
+            if (ac > 0) {
+                fprintf(o, "; i64 _a[%d] = {", ac);
+                for (int k = 0; k < ac; k++) fprintf(o, "%sS[%d]", k ? ", " : "", dep - ac + k);
+                fprintf(o, "}; i64 _r = cyanrt_native(%u, _a, %d); S[%d] = _r; if (cyanrt_gc_pending_flag) cyanrt_gc_poll(); }\n", ni, ac, dep - ac);
+            } else {
+                fprintf(o, "; i64 _r = cyanrt_native(%u, 0, 0); S[%d] = _r; if (cyanrt_gc_pending_flag) cyanrt_gc_poll(); }\n", ni, dep);
+            }
             break;
         }
         case OP_CALLI: {
-            if (pc + 4 > n) { fprintf(stderr, "cyanaot: truncated calli\n"); return -1; }
-            uint32_t ac = rd_u32(c + pc); pc += 4;
-            fprintf(o, "  { i64 fi = st[--sp]; if (fi < 0 || fi >= %u || cyan_fntab_argc[fi] != %d) { ", p->nfunc, (int)ac);
+            if (pc + 4 > n) { fprintf(stderr, "cyanaot: truncated calli\n"); free(sd); return -1; }
+            int ac = (int)rd_u32(c + pc); pc += 4;
+            fprintf(o, "  { i64 fi = S[%d]; if (fi < 0 || fi >= %u || cyan_fntab_argc[fi] != %d) { ", dep - 1, p->nfunc, ac);
             emit_trapset(o, fn, at);
-            fprintf(o, "; cyanrt_trap(\"indirect call: bad function pointer\"); } i64 _r = cyan_fntab[fi](&st[sp - %d]); sp -= %d; st[sp++] = _r; }\n", (int)ac, (int)ac);
+            fprintf(o, "; cyanrt_trap(\"indirect call: bad function pointer\"); } ");
+            fprintf(o, "i64 _a[%d] = {", ac > 0 ? ac : 1);
+            if (ac > 0) {
+                for (int k = 0; k < ac; k++) fprintf(o, "%sS[%d]", k ? ", " : "", dep - 1 - ac + k);
+            } else fprintf(o, "0");
+            fprintf(o, "}; i64 _r = cyan_fntab[fi](_a); S[%d] = _r; }\n", dep - 1 - ac);
             break;
         }
-        case OP_RET: fprintf(o, "  return sp > 0 ? st[--sp] : 0;\n"); break;
+        case OP_RET: if (dep > 0) fprintf(o, "  { i64 _rv = S[%d]; __cyan_depth--; return _rv; }\n", dep - 1); else fprintf(o, "  { __cyan_depth--; return 0; }\n"); break;
         case OP_NEWARR:
-            fprintf(o, "  { i64 n_ = st[sp-1]; if (n_ >= 0) st[sp-1] = (i64)(long)rt_newarr(n_); else { ");
+            fprintf(o, "  { i64 n_ = S[%d]; if (n_ >= 0) S[%d] = (i64)(long)rt_newarr(n_); else { ", dep - 1, dep - 1);
             emit_trapset(o, fn, at);
-            fprintf(o, "; st[sp-1] = (i64)(long)rt_newarr(n_); } if (cyanrt_gc_pending_flag) cyanrt_gc_poll(); }\n");
+            fprintf(o, "; S[%d] = (i64)(long)rt_newarr(n_); } if (cyanrt_gc_pending_flag) cyanrt_gc_poll(); }\n", dep - 1);
             break;
         case OP_ALOAD:
-            fprintf(o, "  { i64 idx = st[--sp], arr = st[--sp]; const i64 *ap = (const i64 *)(long)arr; if (ap && idx >= 0 && idx < ap[-1]) st[sp++] = ap[idx]; else { ");
+            fprintf(o, "  { i64 idx = S[%d], arr = S[%d]; const i64 *ap = (const i64 *)(long)arr; if (ap && idx >= 0 && idx < ap[-1]) S[%d] = ap[idx]; else { ", dep - 1, dep - 2, dep - 2);
             emit_trapset(o, fn, at);
-            fprintf(o, "; st[sp++] = rt_arr_get(ap, idx); } }\n");
+            fprintf(o, "; S[%d] = rt_arr_get(ap, idx); } }\n", dep - 2);
             break;
         case OP_ASTORE:
-            fprintf(o, "  { i64 v = st[--sp], idx = st[--sp], arr = st[--sp]; i64 *ap = (i64 *)(long)arr; if (ap && idx >= 0 && idx < ap[-1]) ap[idx] = v; else { ");
+            fprintf(o, "  { i64 v = S[%d], idx = S[%d], arr = S[%d]; i64 *ap = (i64 *)(long)arr; if (ap && idx >= 0 && idx < ap[-1]) ap[idx] = v; else { ", dep - 1, dep - 2, dep - 3);
             emit_trapset(o, fn, at);
             fprintf(o, "; rt_arr_set(ap, idx, v); } }\n");
             break;
-        case OP_ALEN: fprintf(o, "  { i64 arr = st[--sp]; st[sp++] = rt_arr_len((const i64 *)(long)arr); }\n"); break;
-        case OP_NEWOBJ: fprintf(o, "  st[sp-1] = (i64)(long)rt_newobj(st[sp-1]); if (cyanrt_gc_pending_flag) cyanrt_gc_poll();\n"); break;
-        case OP_FGET: fprintf(o, "  st[sp-1] = rt_fget(st[sp-1], %u);\n", (unsigned)rd_u16(c + pc)); pc += 2; break;
-        case OP_FSET: fprintf(o, "  rt_fset(st[sp-2], %u, st[sp-1]); sp -= 2;\n", (unsigned)rd_u16(c + pc)); pc += 2; break;
-        case OP_ADDR_LOCAL: fprintf(o, "  st[sp++] = (i64)(long)&lv[%u];\n", (unsigned)rd_u16(c + pc)); pc += 2; break;
-        case OP_ADDR_GLOB: fprintf(o, "  st[sp++] = (i64)(long)&G[%u];\n", (unsigned)rd_u32(c + pc)); pc += 4; break;
-        case OP_PLOAD: fprintf(o, "  st[sp-1] = rt_pload(st[sp-1]);\n"); break;
-        case OP_PSTORE: fprintf(o, "  rt_pstore(st[sp-2], st[sp-1]); sp -= 2;\n"); break;
-        case OP_HALT: fprintf(o, "  return 0;\n"); break;
+        case OP_ALEN: fprintf(o, "  S[%d] = rt_arr_len((const i64 *)(long)S[%d]);\n", dep - 1, dep - 1); break;
+        case OP_NEWOBJ: fprintf(o, "  S[%d] = (i64)(long)rt_newobj(S[%d]); if (cyanrt_gc_pending_flag) cyanrt_gc_poll();\n", dep - 1, dep - 1); break;
+        case OP_FGET: fprintf(o, "  S[%d] = rt_fget(S[%d], %u);\n", dep - 1, dep - 1, (unsigned)rd_u16(c + pc)); pc += 2; break;
+        case OP_FSET: fprintf(o, "  rt_fset(S[%d], %u, S[%d]);\n", dep - 2, (unsigned)rd_u16(c + pc), dep - 1); pc += 2; break;
+        case OP_ADDR_LOCAL: fprintf(o, "  S[%d] = (i64)(long)&lv[%u];\n", dep, (unsigned)rd_u16(c + pc)); pc += 2; break;
+        case OP_ADDR_GLOB: fprintf(o, "  S[%d] = (i64)(long)&G[%u];\n", dep, (unsigned)rd_u32(c + pc)); pc += 4; break;
+        case OP_PLOAD: fprintf(o, "  S[%d] = rt_pload(S[%d]);\n", dep - 1, dep - 1); break;
+        case OP_PSTORE: fprintf(o, "  rt_pstore(S[%d], S[%d]);\n", dep - 2, dep - 1); break;
+        case OP_HALT: fprintf(o, "  { __cyan_depth--; return 0; }\n"); break;
         default:
             fprintf(stderr, "cyanaot: illegal opcode 0x%02x at %u in %s\n", op, at, fn->name);
+            free(sd);
             return -1;
         }
         fprintf(o, "L%u_%u: ;\n", fi, pc);
     }
-    fprintf(o, "  return 0;\n}\n\n");
+    fprintf(o, "  { __cyan_depth--; return 0; }\n}\n\n");
+    free(sd);
     return 0;
 }
 
@@ -439,7 +477,13 @@ int main(int argc, char **argv) {
     if (!p.nconst) fputc('"', o), fputc('"', o);
     fprintf(o, "};\n");
     fprintf(o, "static i64 G[%u];\n", p.nglob ? p.nglob : 1);
-    for (uint32_t f = 0; f < p.nfunc; f++) fprintf(o, "static i64 fn_%u(const i64 *p);\n", f);
+    for (uint32_t f = 0; f < p.nfunc; f++) {
+        fprintf(o, "static i64 fnbody_%u(", f);
+        if (p.funcs[f].nparams == 0) fprintf(o, "void");
+        for (int a = 0; a < p.funcs[f].nparams; a++) fprintf(o, "%si64 p%d", a ? ", " : "", a);
+        fprintf(o, ");\n");
+        fprintf(o, "static i64 fn_%u(const i64 *p);\n", f);
+    }
     fprintf(o, "static i64 (*const cyan_fntab[%u])(const i64 *) = {", p.nfunc ? p.nfunc : 1);
     for (uint32_t f = 0; f < p.nfunc; f++) fprintf(o, "%sfn_%u", f ? ", " : "", f);
     if (!p.nfunc) fprintf(o, "0");
@@ -454,10 +498,9 @@ int main(int argc, char **argv) {
         if (gen_func(o, &p, f, srcname, dbg) < 0) { fclose(o); if (!emit_c) unlink(cpath); return 1; }
     }
     for (uint32_t f = 0; f < p.nfunc; f++) {
-        fprintf(o, "static i64 fn_%u(const i64 *p) {\n  if (__cyan_depth >= __CYAN_MAX_DEPTH) { cyanrt_trap_func = ", f);
-        emit_cstr(o, p.funcs[f].name);
-        fprintf(o, "; cyanrt_trap_pc = -1; cyanrt_trap_line = -1; cyanrt_trap(\"stack overflow (recursion too deep)\"); }\n"
-                   "  __cyan_depth++;\n  i64 r = fnbody_%u(p);\n  __cyan_depth--;\n  return r;\n}\n", f);
+        fprintf(o, "static i64 fn_%u(const i64 *p) {\n  return fnbody_%u(", f, f);
+        for (int a = 0; a < p.funcs[f].nparams; a++) fprintf(o, "%sp[%d]", a ? ", " : "", a);
+        fprintf(o, ");\n}\n");
     }
     if (lib_mode) {
         fprintf(o, "static int __cyan_lib_inited;\nstatic i64 __cyan_lib_anchor;\n"
