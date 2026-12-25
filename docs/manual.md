@@ -82,6 +82,8 @@ cyanaot prog.cyb -o prog -g              # 带 DWARF 行号信息（#line + gcc 
 cyanaot prog.cyb -o arm.bin --target aarch64-linux-gnu   # 交叉编译（需 aarch64-linux-gnu-gcc）
 cyanaot lib.cyb --lib -o libmath.so --header math.h      # 共享库 + 头文件
 CYAN_AOT_OPT="-O3 -flto" cyanaot prog.cyb -o prog        # 多个编译开关（按空白拆分）
+cyanaot prog.cyb -o prog --emit-c        # 同时把生成的 C 写到 prog.c
+cyanaot prog.cyb --c-only --c-file prog.c   # 只输出 C，不编译
 ```
 
 `--lib` 导出的 C ABI 为 `int64_t cyan_<name>(int64_t a0, …)`，首次调用前可执行 `cyan_lib_init()`

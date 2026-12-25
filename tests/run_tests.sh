@@ -239,6 +239,11 @@ if command -v python3 >/dev/null 2>&1 && [ -z "$RUN" ]; then
     else
         bad "cyanaot --lib"
     fi
+    if "$BIN/cyanaot" "$T/lib.cyb" -o "$T/emitbin" --emit-c >/dev/null 2>&1 && [ -x "$T/emitbin" ] && grep -q 'fnbody_' "$T/emitbin.c"; then
+        ok; echo "  ok   cyanaot --emit-c keeps binary and writes <out>.c"
+    else
+        bad "cyanaot --emit-c"
+    fi
     if command -v cc >/dev/null 2>&1 && [ -f "$T/libfoo.so" ]; then
         printf '#include <stdio.h>\n#include "foo.h"\nint main(void){ cyan_lib_init(); printf("%%lld", (long long)cyan_add(2,3)); return 0; }\n' > "$T/host.c"
         if cc "$T/host.c" -L"$T" -l:libfoo.so -Wl,-rpath,"$T" -o "$T/host" 2>/dev/null && [ "$("$T/host")" = "5" ]; then

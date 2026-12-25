@@ -1557,13 +1557,18 @@ int64_t rt_gui_alert(int64_t titleh, int64_t msgh) {
     rel(ts); rel(ms);
     return 1;
 #elif GUI_PLATFORM == 0
-    /* Linux/BSD: xmessage or zenity when available; returns 0 when neither exists. */
+    /* Linux/BSD: show the message with xmessage/zenity when a display is available.
+     * The dialog is launched detached (never blocks the program), so headless
+     * and scripted runs return immediately. */
+    if (!getenv("DISPLAY")) return 0;
     char cmd[1024];
     int n = snprintf(cmd, sizeof(cmd),
-        "xmessage -center -title \"%s\" \"%s\" >/dev/null 2>&1 || zenity --info --title=\"%s\" --text=\"%s\" >/dev/null 2>&1",
+        "if command -v xmessage >/dev/null 2>&1; then (xmessage -center -timeout 5 -title \"%s\" \"%s\" >/dev/null 2>&1 &); "
+        "elif command -v zenity >/dev/null 2>&1; then (zenity --info --title=\"%s\" --text=\"%s\" >/dev/null 2>&1 &); fi",
         title, msg, title, msg);
     if (n <= 0 || n >= (int)sizeof(cmd)) return 0;
-    return system(cmd) == 0 ? 1 : 0;
+    (void)system(cmd);
+    return 0;
 #else
     (void)title; (void)msg;
     return 0;

@@ -246,7 +246,7 @@ Cyan 程序以 `.cyb` 文件分发，由 `cyanvm`（解释器 / JIT）执行，�
 - AOT（`cyanaot`）常用选项：`-g`（在生成的 C 里插入 `#line` 并给 C 编译器加 `-g`，ELF 带源码行调试信息）、
   `--target <triple>`（使用 `<triple>-gcc` 交叉编译，如 `aarch64-linux-gnu`）、
   `--lib [--export a,b] [--header out.h]`（生成共享库 `.so` 与 C 头文件，导出 `cyan_<name>(int64_t …)` 包装函数）、
-  `--emit-c out.c`、`--keep-c`。
+  `--emit-c`（C 写到 `<out>.c` 且仍编译二进制）、`--c-file <path>`（C 另存并继续编译）、`--c-only`（只输出 C）、`--keep-c`。
 - AOT（`cyanaot`）把每个函数翻译成一个 C 函数（`fnbody_<i>(i64 p0, …)` + 保持 `const i64 *` 签名的包装 `fn_<i>`），默认用 `-O3` 编译；
   操作数栈按逐 pc 的抽象深度分析结果映射为静态 C 槽位 `S[0..smax-1]`（常量下标，编译器可整体寄存器化），不再有动态 `sp` 索引
   （`CYAN_AOT_OPT` 可覆盖，支持空格分隔的多个开关如 `CYAN_AOT_OPT="-O3 -flto"`），附带内嵌的运行时源码编译成本机 ELF；

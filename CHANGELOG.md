@@ -1,5 +1,15 @@
 # Changelog
 
+## v2.7.3
+
+- **修复 Linux `gui_alert` 阻塞**：仅在有 `DISPLAY` 时用 `xmessage -timeout 5`（或 `zenity`）以后台分离方式弹出，
+  `system()` 立即返回、程序不再等待对话框关闭；无 `DISPLAY` 时直接返回 0。`make test` 在 `DISPLAY=:99.0` 等 X 环境下不再卡住。
+- **修复 `cyanaot --emit-c` 覆盖输出文件**：
+  - `--emit-c`：把生成的 C 写到 `<out>.c`，**同时**照常编译出 `<out>` 二进制（不再把 `-o` 目标改写成 C 文本）；
+  - `--c-file <path>` / `--emit-c=<path>`：把 C 写到指定路径并继续编译；
+  - `--c-only`：只输出 C（写到 `--c-file` 或 `-o` 指定路径）不编译二进制。
+- 测试增加 `--emit-c` 产物检查（二进制存在且同名 `.c` 生成）。
+
 ## v2.7.2
 
 - **AOT 虚拟栈提升为静态槽位**：`cyanaot` 在生成 C 前对每个 pc 做抽象栈深度分析（`aot_stack_analyze` 输出逐 pc 深度表），
