@@ -14,7 +14,8 @@ typedef struct { int kind; char text[256]; long long val; int line; int is_float
 static Tok *toks; static int ntok, tpos;
 
 static const char *keywords[] = { "int", "string", "void", "if", "else", "while", "for",
-    "return", "break", "continue", "do", "switch", "case", "default",
+    "return", "break", "continue", "goto", "do", "switch", "case", "default",
+    "typedef", "inline", "char", "long", "short", "unsigned", "signed", "union",
     "bool", "const", "strings", "true", "false", "struct", "double", "list", "map", "try", "catch", "namespace", "enum", "static", NULL };
 
 static const char *g_srcname = "<input>";
@@ -543,14 +544,16 @@ static int struct_of(int t) { return t - TY_STRUCT_BASE; }
 typedef struct {
     char name[64];
     int nfields;
+    int defined;
+    int is_union;
     char fname[MAX_FIELDS][32];
     int ftype[MAX_FIELDS];
+    int foff[MAX_FIELDS];
 } StructDef;
 static StructDef g_structs[MAX_STRUCTS];
 static int g_nstructs = 0;
 static int g_ns_active = 0;
 static char g_ns_name[64];
-/* Prefix a top-level definition name with the current namespace. */
 static void ns_prefix_def(char *name, int sz, int line) {
     if (!g_ns_active) return;
     if (strlen(name) + strlen(g_ns_name) + 2 >= (size_t)sz)
@@ -559,6 +562,34 @@ static void ns_prefix_def(char *name, int sz, int line) {
     snprintf(tmp, sizeof(tmp), "%.63s::%.63s", g_ns_name, name);
     snprintf(name, (size_t)sz, "%.*s", sz - 1, tmp);
 }
+/* typedef aliases: name -> type id (resolved at typedef time) */
+typedef struct { char name[64]; int ty; } TypeAlias;
+static TypeAlias g_taliases[256];
+static int g_ntaliases = 0;
+static int find_type_alias(const char *nm) {
+    int i;
+    if (g_ns_active && !strstr(nm, "::")) {
+        char q[140];
+        snprintf(q, sizeof(q), "%s::%s", g_ns_name, nm);
+        for (i = 0; i < g_ntaliases; i++) if (strcmp(g_taliases[i].name, q) == 0) return g_taliases[i].ty;
+    }
+    for (i = 0; i < g_ntaliases; i++) if (strcmp(g_taliases[i].name, nm) == 0) return g_taliases[i].ty;
+    return -1;
+}
+static void add_type_alias(const char *nm, int ty, int line) {
+    char q[64];
+    snprintf(q, sizeof(q), "%.63s", nm);
+    ns_prefix_def(q, sizeof(q), line);
+    if (find_type_alias(q) >= 0 && !g_ns_active) {
+        for (int i = 0; i < g_ntaliases; i++) if (strcmp(g_taliases[i].name, q) == 0) { g_taliases[i].ty = ty; return; }
+    }
+    if (g_ntaliases >= 256) die(line, "too many typedefs");
+    snprintf(g_taliases[g_ntaliases].name, 64, "%s", q);
+    g_taliases[g_ntaliases].ty = ty;
+    g_ntaliases++;
+}
+static int g_allow_incomplete = 0;
+/* Prefix a top-level definition name with the current namespace. */
 /* Compile-time integer constants: `const int N = 3;` and `enum` values.
  * Used for array sizes, enum values and constant global initializers. */
 typedef struct { char name[64]; int64_t val; } ConstDef;
@@ -676,6 +707,13 @@ static int find_field(const StructDef *sd, const char *nm) {
 }
 static int stmt_starts_struct_decl(void) {
     if (cur()->kind != TK_IDENT) return 0;
+    if (find_type_alias(cur()->text) >= 0) {
+        Tok *p1 = peek(1);
+        if (p1->kind == TK_IDENT) return 1;
+        if (p1->kind == TK_PUNCT && (strcmp(p1->text, "*") == 0)) return 1;
+        if (p1->kind == TK_PUNCT && strcmp(p1->text, "(") == 0 && peek(2)->kind == TK_PUNCT && strcmp(peek(2)->text, "*") == 0) return 1;
+        return 0;
+    }
     int k = 1;
     if (peek(1)->kind == TK_PUNCT && strcmp(peek(1)->text, "::") == 0 && peek(2)->kind == TK_IDENT) {
         char qn[140];
@@ -774,6 +812,10 @@ static int func_idx(const char *name) {
 }
 
 typedef struct { int brk[64]; int nbrk; int cont[64]; int ncont; int is_switch; } Loop;
+typedef struct { char name[64]; uint32_t pc; } LabelDef;
+typedef struct { char name[64]; uint32_t patch; int line; } GotoFix;
+static LabelDef g_labels[128]; static int g_nlabels;
+static GotoFix g_gotos[256]; static int g_ngotos;
 static Loop loops[32]; static int nloop;
 
 typedef struct { int gidx; int type; int64_t ival; int alen; int isobj; char sval[256]; int nvals; int64_t *vals; } GInit;
@@ -1094,7 +1136,7 @@ static int parse_postfix_fields(int *t, const char *name, int line) {
         int fi = find_field(sd, cur()->text);
         if (fi < 0) die(cur()->line, "struct '%s' has no field '%s'", sd->name, cur()->text);
         next();
-        emit1(OP_FGET); emit16((uint16_t)fi);
+        emit1(OP_FGET); emit16((uint16_t)sd->foff[fi]);
         vty = sd->ftype[fi];
     }
     if (is_p("[") && vty == TY_LIST) {
@@ -1164,7 +1206,7 @@ static int parse_primary(int *t) {
             next();
             int tmp;
             var_load(anm, aln, &tmp);
-            emit_push_i64((int64_t)fi * 8);
+            emit_push_i64((int64_t)sd->foff[fi] * 8);
             emit1(OP_ADD);
             *t = ptr_to(sd->ftype[fi]);
             return 0;
@@ -1738,7 +1780,21 @@ static int parse_type(void) {
     else if (is_kw("strings")) { next(); t = TY_SARR; }
     else if (is_kw("list")) { next(); t = TY_LIST; }
     else if (is_kw("map")) { next(); t = TY_MAP; }
+    else if (is_kw("char")) { next(); t = TY_INT; }
+    else if (is_kw("short") || is_kw("long") || is_kw("unsigned") || is_kw("signed")) {
+        while (is_kw("short") || is_kw("long") || is_kw("unsigned") || is_kw("signed") || is_kw("int") || is_kw("char")) next();
+        t = TY_INT;
+    }
     else if (is_kw("enum")) { next(); if (cur()->kind == TK_IDENT) next(); t = TY_INT; }
+    else if (is_kw("struct") || is_kw("union")) {
+        int isu = is_kw("union");
+        next();
+        if (cur()->kind != TK_IDENT) die(cur()->line, "expected %s name", isu ? "union" : "struct");
+        int si = find_struct(cur()->text);
+        if (si < 0) die(cur()->line, "unknown %s '%s'", isu ? "union" : "struct", cur()->text);
+        next();
+        t = TY_STRUCT_BASE + si;
+    }
     else if (is_kw("void")) { next(); t = TY_VOID; }
     else if (cur()->kind == TK_IDENT) {
         int k = 1, nsteps = 0;
@@ -1751,12 +1807,69 @@ static int parse_type(void) {
             memcpy(qn + nl + 2, peek(k + 1)->text, tl + 1);
             k += 2; nsteps++;
         }
-        int si = find_struct(qn);
-        if (si >= 0) { for (int j = 0; j <= nsteps * 2; j++) next(); t = TY_STRUCT_BASE + si; }
+        int al = find_type_alias(qn);
+        int si = al >= 0 ? -1 : find_struct(qn);
+        if (al >= 0) { for (int j = 0; j <= nsteps * 2; j++) next(); t = al; }
+        else if (si >= 0) { for (int j = 0; j <= nsteps * 2; j++) next(); t = TY_STRUCT_BASE + si; }
     }
     if (!t) die(cur()->line, "expected type but got '%s'", cur()->text);
     while (is_p("*")) { next(); t = ptr_to(t); }
+    if (is_struct_ty(t) && !g_allow_incomplete && !g_structs[struct_of(t)].defined)
+        die(cur()->line, "incomplete struct '%s' (define it first or use a pointer)", g_structs[struct_of(t)].name);
     return t;
+}
+
+/* typedef <type> <name>;  |  typedef struct [Tag] { ... } <name>; */
+static void parse_struct_fields_into(int si, int is_union);
+static void parse_typedef(void) {
+    int line = cur()->line;
+    next(); /* typedef */
+    if (is_kw("struct") && (peek(1)->kind == TK_PUNCT && strcmp(peek(1)->text, "{") == 0)) {
+        next(); /* struct */
+        if (g_nstructs >= MAX_STRUCTS) die(line, "too many structs (max %d)", MAX_STRUCTS);
+        int si = g_nstructs++;
+        StructDef *sd = &g_structs[si];
+        memset(sd, 0, sizeof(*sd));
+        snprintf(sd->name, sizeof(sd->name), "__anon_%d", si);
+        parse_struct_fields_into(si, 0);
+        g_structs[si].defined = 1;
+        if (cur()->kind != TK_IDENT) die(cur()->line, "expected typedef name");
+        char nm[64];
+        snprintf(nm, sizeof(nm), "%.63s", cur()->text);
+        next(); expect(";");
+        add_type_alias(nm, TY_STRUCT_BASE + si, line);
+        return;
+    }
+    if (is_kw("struct") && peek(1)->kind == TK_IDENT && peek(2)->kind == TK_PUNCT && strcmp(peek(2)->text, "{") == 0) {
+        next(); /* struct */
+        char tag[64];
+        snprintf(tag, sizeof(tag), "%.63s", cur()->text);
+        next();
+        ns_prefix_def(tag, sizeof(tag), line);
+        if (find_struct(tag) >= 0) die(line, "duplicate struct '%s'", tag);
+        if (g_nstructs >= MAX_STRUCTS) die(line, "too many structs (max %d)", MAX_STRUCTS);
+        int si = g_nstructs++;
+        StructDef *sd = &g_structs[si];
+        memset(sd, 0, sizeof(*sd));
+        snprintf(sd->name, sizeof(sd->name), "%s", tag);
+        parse_struct_fields_into(si, 0);
+        g_structs[si].defined = 1;
+        if (cur()->kind != TK_IDENT) die(cur()->line, "expected typedef name");
+        char nm[64];
+        snprintf(nm, sizeof(nm), "%.63s", cur()->text);
+        next(); expect(";");
+        add_type_alias(nm, TY_STRUCT_BASE + si, line);
+        return;
+    }
+    g_allow_incomplete = 1;
+    int ty = parse_type();
+    g_allow_incomplete = 0;
+    if (ty == TY_VOID) die(line, "typedef cannot alias void");
+    if (cur()->kind != TK_IDENT) die(cur()->line, "expected typedef name");
+    char nm[64];
+    snprintf(nm, sizeof(nm), "%.63s", cur()->text);
+    next(); expect(";");
+    add_type_alias(nm, ty, line);
 }
 
 /* enum [Name] { A, B = 5, C };  — enumerators become compile-time int constants. */
@@ -1789,38 +1902,65 @@ static void parse_enum_def(void) {
 }
 
 /* struct Name { type field; ... };  (structs; fields may be int, string, double, list, struct or pointers) */
-static void parse_struct_def(void) {
-    int line = cur()->line;
-    next(); /* struct */
-    if (cur()->kind != TK_IDENT) die(line, "expected struct name");
-    char name[64];
-    snprintf(name, sizeof(name), "%.63s", cur()->text);
-    next();
-    ns_prefix_def(name, sizeof(name), line);
-    if (find_struct(name) >= 0) die(line, "duplicate struct '%s'", name);
-    if (g_nstructs >= MAX_STRUCTS) die(line, "too many structs (max %d)", MAX_STRUCTS);
-    expect("{");
-    int si = g_nstructs;
+static void parse_struct_fields_into(int si, int is_union) {
     StructDef *sd = &g_structs[si];
-    memset(sd, 0, sizeof(*sd));
-    snprintf(sd->name, sizeof(sd->name), "%s", name);
+    sd->is_union = is_union;
+    expect("{");
     while (!is_p("}")) {
-        if (cur()->kind == TK_EOF) die(line, "unterminated struct '%s'", name);
+        if (cur()->kind == TK_EOF) die(0, "unterminated struct '%s'", sd->name);
         int fty = parse_type();
         if (fty == TY_VOID) die(cur()->line, "struct field cannot be void");
         if (cur()->kind != TK_IDENT) die(cur()->line, "expected field name");
-        if (sd->nfields >= MAX_FIELDS) die(line, "too many fields in struct '%s' (max %d)", name, MAX_FIELDS);
+        if (sd->nfields >= MAX_FIELDS) die(0, "too many fields in struct '%s' (max %d)", sd->name, MAX_FIELDS);
         snprintf(sd->fname[sd->nfields], sizeof(sd->fname[0]), "%.31s", cur()->text);
-        if (find_field(sd, sd->fname[sd->nfields]) >= 0) die(cur()->line, "duplicate field '%s' in struct '%s'", cur()->text, name);
+        if (find_field(sd, sd->fname[sd->nfields]) >= 0) die(cur()->line, "duplicate field '%s' in struct '%s'", cur()->text, sd->name);
         sd->ftype[sd->nfields] = fty;
+        sd->foff[sd->nfields] = is_union ? 0 : sd->nfields;
         sd->nfields++;
         next();
         expect(";");
     }
     expect("}");
-    expect(";");
-    g_nstructs++;
 }
+
+static void parse_struct_def_kw(int is_union) {
+    int line = cur()->line;
+    next(); /* struct / union */
+    if (cur()->kind != TK_IDENT) die(line, "expected struct name");
+    char name[64];
+    snprintf(name, sizeof(name), "%.63s", cur()->text);
+    next();
+    ns_prefix_def(name, sizeof(name), line);
+    int existing = -1;
+    for (int i = 0; i < g_nstructs; i++) if (strcmp(g_structs[i].name, name) == 0) existing = i;
+    if (is_p(";")) {
+        /* forward declaration: struct Name; */
+        next();
+        if (existing >= 0) {
+            if (g_structs[existing].defined) die(line, "duplicate struct '%s'", name);
+            return;
+        }
+        if (g_nstructs >= MAX_STRUCTS) die(line, "too many structs (max %d)", MAX_STRUCTS);
+        StructDef *sd = &g_structs[g_nstructs++];
+        memset(sd, 0, sizeof(*sd));
+        snprintf(sd->name, sizeof(sd->name), "%s", name);
+        sd->defined = 0;
+        return;
+    }
+    if (existing >= 0 && g_structs[existing].defined) die(line, "duplicate struct '%s'", name);
+    int si;
+    if (existing >= 0) si = existing;
+    else {
+        if (g_nstructs >= MAX_STRUCTS) die(line, "too many structs (max %d)", MAX_STRUCTS);
+        si = g_nstructs++;
+        memset(&g_structs[si], 0, sizeof(StructDef));
+        snprintf(g_structs[si].name, sizeof(g_structs[si].name), "%s", name);
+    }
+    parse_struct_fields_into(si, is_union);
+    g_structs[si].defined = 1;
+    expect(";");
+}
+static void parse_struct_def(void) { parse_struct_def_kw(0); }
 
 /* Index just past the '}' matching the '{' at open_pos. */
 static int scan_brace(int open_pos) {
@@ -1858,14 +1998,14 @@ static void emit_struct_list_inits(int ty) {
         if (sd->ftype[i] == TY_LIST || sd->ftype[i] == TY_MAP) {
             emit1(OP_DUP);
             emit1(OP_CALLN); emit32((uint32_t)(sd->ftype[i] == TY_LIST ? NAT_LIST_NEW : NAT_MAP_NEW));
-            emit1(OP_FSET); emit16((uint16_t)i);
+            emit1(OP_FSET); emit16((uint16_t)sd->foff[i]);
         } else if (is_struct_ty(sd->ftype[i])) {
             int sub = struct_of(sd->ftype[i]);
             emit1(OP_DUP);
             emit1(OP_PUSH); emit32((uint32_t)g_structs[sub].nfields);
             emit1(OP_NEWOBJ);
             emit_struct_list_inits(sd->ftype[i]);
-            emit1(OP_FSET); emit16((uint16_t)i);
+            emit1(OP_FSET); emit16((uint16_t)sd->foff[i]);
         }
     }
 }
@@ -2239,7 +2379,7 @@ static int parse_field_assign(void) {
         } else if (!is_struct_ty(nf)) {
             die(ln, "field '%s' is not a struct (%s)", sd->fname[fi], tyname(nf));
         }
-        emit1(OP_FGET); emit16((uint16_t)fi);
+        emit1(OP_FGET); emit16((uint16_t)sd->foff[fi]);
         if (arrow2) { emit1(OP_PLOAD); sd = &g_structs[struct_of(ptr_base(nf))]; }
         else sd = &g_structs[struct_of(nf)];
         next();
@@ -2250,7 +2390,7 @@ static int parse_field_assign(void) {
     }
     int fty = sd->ftype[fi];
     if (fty == TY_LIST && is_p("[")) {
-        emit1(OP_FGET); emit16((uint16_t)fi);
+        emit1(OP_FGET); emit16((uint16_t)sd->foff[fi]);
         next(); /* [ */
         int it;
         if (parse_expr(&it) < 0) return 1;
@@ -2270,23 +2410,24 @@ static int parse_field_assign(void) {
         int rt;
         if (parse_expr(&rt) < 0) return 1;
         if (rt != fty)
-            die(ln, "type mismatch assigning to field '%s': expected %s, got %s", sd->fname[fi], tyname(fty), tyname(rt));
+            if (!(is_ptr_ty(fty) && rt == TY_INT))
+                die(ln, "type mismatch assigning to field '%s': expected %s, got %s", sd->fname[fi], tyname(fty), tyname(rt));
         if (is_struct_ty(fty)) { emit1(OP_CALLN); emit32((uint32_t)NAT_OBJ_COPY); }
-        emit1(OP_FSET); emit16((uint16_t)fi);
+        emit1(OP_FSET); emit16((uint16_t)sd->foff[fi]);
     } else if (is_comp) {
         next();
-        emit1(OP_DUP); emit1(OP_FGET); emit16((uint16_t)fi);
+        emit1(OP_DUP); emit1(OP_FGET); emit16((uint16_t)sd->foff[fi]);
         int rt;
         if (parse_expr(&rt) < 0) return 1;
         emit_compound(op, fty, rt, ln);
-        emit1(OP_FSET); emit16((uint16_t)fi);
+        emit1(OP_FSET); emit16((uint16_t)sd->foff[fi]);
     } else {
         next();
         if (fty != TY_INT) die(ln, "field '%s' cannot be incremented/decremented (not int)", sd->fname[fi]);
-        emit1(OP_DUP); emit1(OP_FGET); emit16((uint16_t)fi);
+        emit1(OP_DUP); emit1(OP_FGET); emit16((uint16_t)sd->foff[fi]);
         emit1(OP_PUSH); emit32(1);
         emit1(op[0] == '-' ? OP_SUB : OP_ADD);
-        emit1(OP_FSET); emit16((uint16_t)fi);
+        emit1(OP_FSET); emit16((uint16_t)sd->foff[fi]);
     }
     return 1;
 }
@@ -2375,22 +2516,22 @@ static int parse_structarr_field_assign(void) {
         next();
         int rt;
         if (parse_expr(&rt) < 0) return 1;
-        if (rt != fty) die(ln, "type mismatch assigning to field '%s': expected %s, got %s", sd->fname[fi], tyname(fty), tyname(rt));
-        emit1(OP_FSET); emit16((uint16_t)fi);
+        if (rt != fty && !(is_ptr_ty(fty) && rt == TY_INT)) die(ln, "type mismatch assigning to field '%s': expected %s, got %s", sd->fname[fi], tyname(fty), tyname(rt));
+        emit1(OP_FSET); emit16((uint16_t)sd->foff[fi]);
     } else if (is_comp) {
         next();
-        emit1(OP_DUP); emit1(OP_FGET); emit16((uint16_t)fi);
+        emit1(OP_DUP); emit1(OP_FGET); emit16((uint16_t)sd->foff[fi]);
         int rt;
         if (parse_expr(&rt) < 0) return 1;
         emit_compound(op, fty, rt, ln);
-        emit1(OP_FSET); emit16((uint16_t)fi);
+        emit1(OP_FSET); emit16((uint16_t)sd->foff[fi]);
     } else {
         next();
         if (fty != TY_INT) die(ln, "field '%s' cannot be incremented/decremented (not int)", sd->fname[fi]);
-        emit1(OP_DUP); emit1(OP_FGET); emit16((uint16_t)fi);
+        emit1(OP_DUP); emit1(OP_FGET); emit16((uint16_t)sd->foff[fi]);
         emit1(OP_PUSH); emit32(1);
         emit1(op[0] == '-' ? OP_SUB : OP_ADD);
-        emit1(OP_FSET); emit16((uint16_t)fi);
+        emit1(OP_FSET); emit16((uint16_t)sd->foff[fi]);
     }
     return 1;
 }
@@ -2465,7 +2606,7 @@ static int try_parse_assign(void) {
                 if (!cur_ty) die(ln, "undefined variable '%s'", nm);
                 if (vt != cur_ty) {
                     if (cur_ty == TY_STR && vt == TY_SARR) { /* handle assignment */ }
-                    else die(ln, "type mismatch assigning to '%s': expected %s, got %s", nm, tyname(cur_ty), tyname(vt));
+                    else if (!(is_ptr_ty(cur_ty) && vt == TY_INT)) die(ln, "type mismatch assigning to '%s': expected %s, got %s", nm, tyname(cur_ty), tyname(vt));
                 }
                 if (is_struct_ty(cur_ty)) { emit1(OP_CALLN); emit32((uint32_t)NAT_OBJ_COPY); }
                 var_store(nm);
@@ -2550,7 +2691,7 @@ static int try_parse_assign(void) {
                 } else if (cur_ty == TY_SARR && vt == TY_STR) {
                     /* assigning a string handle to a strings variable: keep type */
                 } else {
-                    die(ln, "type mismatch assigning to '%s': expected %s, got %s", nm, tyname(cur_ty), tyname(vt));
+                    if (!(is_ptr_ty(cur_ty) && vt == TY_INT)) die(ln, "type mismatch assigning to '%s': expected %s, got %s", nm, tyname(cur_ty), tyname(vt));
                 }
             }
             if (is_struct_ty(cur_ty)) { emit1(OP_CALLN); emit32((uint32_t)NAT_OBJ_COPY); }
@@ -2756,9 +2897,38 @@ static void parse_stmt(void) {
 static void parse_stmt_inner(void) {
     int line = cur()->line;
     mark_line(line);
+    if (cur()->kind == TK_IDENT && peek(1)->kind == TK_PUNCT && strcmp(peek(1)->text, ":") == 0) {
+        char nm[64];
+        snprintf(nm, sizeof(nm), "%.63s", cur()->text);
+        for (int i = 0; i < g_nlabels; i++)
+            if (strcmp(g_labels[i].name, nm) == 0) die(line, "duplicate label '%s'", nm);
+        if (g_nlabels >= 128) die(line, "too many labels");
+        next(); next();
+        snprintf(g_labels[g_nlabels].name, 64, "%s", nm);
+        g_labels[g_nlabels].pc = here();
+        g_nlabels++;
+        return;
+    }
+    if (is_kw("goto")) {
+        next();
+        if (cur()->kind != TK_IDENT) die(line, "expected label name after goto");
+        char nm[64];
+        snprintf(nm, sizeof(nm), "%.63s", cur()->text);
+        next();
+        expect(";");
+        if (g_ngotos >= 256) die(line, "too many goto statements");
+        emit1(OP_JMP);
+        uint32_t at = here();
+        emit32(0);
+        snprintf(g_gotos[g_ngotos].name, 64, "%s", nm);
+        g_gotos[g_ngotos].patch = at;
+        g_gotos[g_ngotos].line = line;
+        g_ngotos++;
+        return;
+    }
     if (is_kw("try")) { parse_try_stmt(); return; }
     if (is_p("{")) { parse_block(); return; }
-    if (is_kw("int") || is_kw("string") || is_kw("bool") || is_kw("strings") || is_kw("const") || is_kw("double") || is_kw("list") || is_kw("map") || is_kw("void") || is_kw("static") || stmt_starts_struct_decl()) { parse_decl(); return; }
+    if (is_kw("int") || is_kw("string") || is_kw("bool") || is_kw("strings") || is_kw("const") || is_kw("double") || is_kw("list") || is_kw("map") || is_kw("void") || is_kw("char") || is_kw("long") || is_kw("short") || is_kw("unsigned") || is_kw("signed") || is_kw("struct") || is_kw("union") || is_kw("static") || stmt_starts_struct_decl()) { parse_decl(); return; }
     if (is_kw("if")) {
         next(); expect("(");
         int t;
@@ -2802,7 +2972,7 @@ static void parse_stmt_inner(void) {
         int saved_fn = nlocals;
         g_scope_cur++;
         next(); expect("(");
-        if (is_kw("int") || is_kw("string") || is_kw("bool") || is_kw("strings") || is_kw("const") || is_kw("double") || is_kw("list") || is_kw("map") || is_kw("void") || is_kw("static")) parse_decl();
+        if (is_kw("int") || is_kw("string") || is_kw("bool") || is_kw("strings") || is_kw("const") || is_kw("double") || is_kw("list") || is_kw("map") || is_kw("void") || is_kw("char") || is_kw("long") || is_kw("short") || is_kw("unsigned") || is_kw("signed") || is_kw("struct") || is_kw("union") || is_kw("static")) parse_decl();
         else if (!is_p(";")) { if (!try_parse_assign()) { int t; parse_expr(&t); emit1(OP_POP); } expect(";"); }
         else expect(";");
         uint32_t top = here();
@@ -3042,6 +3212,8 @@ static void parse_function(int rettype) {
     g_scope_cur = 0;
     g_try_cur = 0;
     g_max_locals = 0;
+    g_nlabels = 0;
+    g_ngotos = 0;
     int nparams = 0;
     if (!is_p(")")) {
         if (is_kw("void") && peek(1)->kind == TK_PUNCT && strcmp(peek(1)->text, ")") == 0) {
@@ -3107,6 +3279,19 @@ static void parse_function(int rettype) {
     funcs[fi].nlines = 0;
     if (!is_p("{")) die(cur()->line, "expected '{' for function body");
     parse_block_body();
+    for (int gi = 0; gi < g_ngotos; gi++) {
+        int found = -1;
+        for (int li = 0; li < g_nlabels; li++)
+            if (strcmp(g_labels[li].name, g_gotos[gi].name) == 0) { found = (int)g_labels[li].pc; break; }
+        if (found < 0) die(g_gotos[gi].line, "undefined label '%s'", g_gotos[gi].name);
+        int32_t rel = (int32_t)found - (int32_t)(g_gotos[gi].patch + 4);
+        char *code = (char *)funcs[fi].code;
+        if (g_gotos[gi].patch + 4 > funcs[fi].len) die(g_gotos[gi].line, "internal goto patch error");
+        code[g_gotos[gi].patch] = (char)(rel & 0xff);
+        code[g_gotos[gi].patch + 1] = (char)((rel >> 8) & 0xff);
+        code[g_gotos[gi].patch + 2] = (char)((rel >> 16) & 0xff);
+        code[g_gotos[gi].patch + 3] = (char)((rel >> 24) & 0xff);
+    }
     /* implicit return 0 */
     emit1(OP_PUSH); emit32(0);
     emit1(OP_RET);
@@ -3350,8 +3535,11 @@ static void parse_namespace(void) {
     while (!is_p("}")) {
         if (cur()->kind == TK_EOF) die(line, "unterminated namespace '%s'", nm);
         if (is_kw("struct")) { parse_struct_def(); continue; }
+        if (is_kw("union")) { parse_struct_def_kw(1); continue; }
         if (is_kw("enum")) { parse_enum_def(); continue; }
         if (is_kw("namespace")) { parse_namespace(); continue; }
+        if (is_kw("typedef")) { parse_typedef(); continue; }
+        if (is_kw("inline")) { next(); continue; }
         int ty = parse_type();
         if (peek(1)->kind == TK_PUNCT && strcmp(peek(1)->text, "(") == 0) {
             parse_function(ty);
@@ -3477,8 +3665,11 @@ int main(int argc, char **argv) {
 
     while (cur()->kind != TK_EOF) {
         if (is_kw("struct")) { parse_struct_def(); continue; }
+        if (is_kw("union")) { parse_struct_def_kw(1); continue; }
         if (is_kw("enum")) { parse_enum_def(); continue; }
         if (is_kw("namespace")) { parse_namespace(); continue; }
+        if (is_kw("typedef")) { parse_typedef(); continue; }
+        if (is_kw("inline")) { next(); continue; }
         int ty = parse_type();
         if (peek(1)->kind == TK_PUNCT && strcmp(peek(1)->text, "(") == 0) {
             parse_function(ty);

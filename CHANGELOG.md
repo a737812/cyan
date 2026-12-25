@@ -1,5 +1,18 @@
 # Changelog
 
+## v2.8.0
+
+C 兼容层集中补齐（豆包 28 项清单中的 typedef / struct_recursive 及多项 C 语法糖）。
+
+- **`typedef`**：基础类型、指针、结构体（含 `typedef struct Name { ... } Alias;`、匿名 `typedef struct { ... } Alias;`、`typedef struct Name Alias;`）别名；别名可用于变量/参数/返回值/字段类型；命名空间内 typedef 会加上命名空间前缀。
+- **前向声明与自引用结构体**：`struct Node;` 前向声明；`struct Node { int val; struct Node *next; };` 指针自引用；`Node a; a.next = &b; ... cur = cur->next;` 链式遍历；按值包含未定义结构体编译期报错。`struct Name` / `union Name` 前缀类型写法可用。
+- **`union`**：字段共享槽位 0（`StructDef.foff[]` 字段偏移，FGET/FSET 与字段取址统一走偏移）；支持嵌套 union/结构体、`typedef union`、匿名 union 字段；`EMIT` 字段初始化、按值复制照常工作。
+- **`goto` / 标签**：`label:` 与 `goto label;`，函数作用域标签表 + 跳转回填（支持前向、后向跳转；未定义标签报错）。
+- **`char` 与整数修饰符**：`char`（字符字面量 `'A'`/`'\x41'` 已由词法器支持）、`short`/`long`/`unsigned`/`signed` 归一为 64 位 int。
+- **`inline`**：函数前的 `inline` 关键字被接受。
+- 指针类型可接受整数 0 赋值，且可与 0 比较（空指针语义）。
+- 新增 `tests/cases/c_compat.cy`（typedef/递归链表/goto/char/unsigned/inline/union），总测试 101 项，三后端逐字节一致。
+
 ## v2.7.3
 
 - **修复 Linux `gui_alert` 阻塞**：仅在有 `DISPLAY` 时用 `xmessage -timeout 5`（或 `zenity`）以后台分离方式弹出，

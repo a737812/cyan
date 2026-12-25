@@ -349,6 +349,20 @@ int main() {
   `map_new()`、`map_set(m, k, v)`、`map_get(m, k)`、`map_has(m, k)`、`map_del(m, k)`、
   `map_len(m)`、`map_keys(m)`（返回字符串 `list`）、`map_clear(m)`；哈希表实现，由 GC 自动回收。
 
+## 9.y C 兼容补充
+
+- **`typedef`**：`typedef int myint;`、`typedef struct Point Pt;`、`typedef struct { ... } Pair;`、
+  `typedef struct Point { ... } Point;`、`typedef Node *NodePtr;`；别名在类型位置（局部、全局、参数、返回值、结构体字段）直接可用。
+- **前向声明与自引用结构体**：`struct Node;` 声明不完整类型；`struct Node { int val; struct Node *next; };`
+  通过指针自引用；按值包含未定义结构体会在编译期报 `incomplete struct`。
+- **`union`**：`union U { int i; double d; };` 所有字段共享同一槽位（偏移 0），字段读写语法同结构体，
+  也支持嵌套与 `typedef union`；结构体字段可以是 union。
+- **`goto` 与标签**：`label: ... goto label;`，标签函数作用域，前向/后向跳转均可；未定义标签编译期报错。
+- **`char` / 整数修饰**：`char` 为 8 位字符语义（按 `int` 存储）、字符字面量 `'A'` / `'\n'` / `'\x41'`；
+  `short` / `long` / `unsigned` / `signed` 修饰符被接受并归一为 64 位整数。
+- **`inline`**：函数声明前可写 `inline`（语义上等价普通函数，由编译器与后端决定内联）。
+- 指针字段/变量可赋值整数 `0` 作为空指针；指针与 `0` 可直接比较（`cur != 0`）。
+
 ## 10. 编译器容量
 
 下表是当前实现的资源容量（超出时编译期给出明确诊断，可按需调整重编）：
