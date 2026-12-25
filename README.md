@@ -33,6 +33,7 @@ Hello, Cyan!
 - **FFI（C ABI 动态调用）**：`ffi_open`/`ffi_sym`/`ffi_call`/`ffi_call_i32`/`ffi_to_cstr`/`ffi_from_cstr`/`ffi_free`/`ffi_err` —— dlopen 任意共享库，最多 6 个整数/指针实参的 C 函数调用；失败走可恢复错误
 - **语言完备性**：`enum`、`const int` 常量折叠（数组大小/全局初始化/`enum` 值）、数组初始化器（`int a[N]={…}` / `a[]={…}`，支持 int/string/double/struct）、`format`（printf 风格，含标志/宽度/精度如 `%.2f` `%-10s` `%05d` `%*d`）、按值嵌套结构体（`a.b.c`）、`static` 局部变量、字符串下标读写 `s[i]=c`、`double` 数组、全局结构体数组、嵌套命名空间与限定全局变量赋值、未使用变量警告
 - **FFI 扩展**：`ffi_invoke` / `ffi_invoke_d` 支持混合 int/指针/string/double 实参（≤6 GP + 8 FP 寄存器）、`double` 返回值和可变参数函数（printf 类）
+- **可变参数与嵌套函数**：`int f(int n, ...)` + `va_start/va_arg/va_end`（或 `va_count()/va_arg(i)`）；函数体内定义嵌套函数（可递归，自动捕获外层局部变量）
 - **C 兼容层**：`typedef`（基础类型/结构体/匿名结构体/指针）、`struct Node;` 前向声明与指针自引用结构体、`union`（字段共享槽位）、`goto`/标签、`char` 与 `short/long/unsigned/signed`、`inline`、空指针 `0` 赋值与比较
 - **函数指针**：`int (*fp)(int, int)` / `double (*f)(double)` 声明（局部、全局、参数、`static`），函数名或 `&fn` 赋值，`fp(a, b)` 间接调用（`OP_CALLI`），三后端一致
 - **内建 `map`**：字符串键 → 整数哈希表，`map_new/set/get/has/del/len/keys/clear`，GC 自动管理

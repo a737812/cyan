@@ -485,6 +485,10 @@ static void tokenize(const char *src) {
             add_tok(TK_STR, buf, n, 0, ln);
             continue;
         }
+        if (c == '.' && src[i + 1] == '.' && src[i + 2] == '.') {
+            add_tok(TK_PUNCT, "...", 3, 0, line);
+            i += 3; continue;
+        }
         if ((c == '<' && src[i + 1] == '<' && src[i + 2] == '=') ||
             (c == '>' && src[i + 1] == '>' && src[i + 2] == '=')) {
             char three[4] = { c, c, '=', 0 };
@@ -730,10 +734,21 @@ static int stmt_starts_struct_decl(void) {
 typedef struct { char name[64]; int type; int slot; int is_const; int used; int line; int alias_gidx; int sig; } Local;
 typedef struct { char name[64]; int type; int idx; int is_const; int sig; } Global;
 typedef struct {
+    Local loc[256];
+    int n;
+    int cap_gidx[256];
+    int cap_slot[256];
+    int cap_src_alias[256];
+    int cap_init[256];
+    int outer_fi;
+} OuterSnap;
+static OuterSnap *g_outer_snap = NULL;
+typedef struct {
     char name[64]; int nparams; int nlocals; int defined; int rettype;
     uint8_t *code; uint32_t len, cap;
     uint32_t *line_pc, *line_ln; int nlines, caplines;   /* CYB v2 source line table */
     int ptypes[16];                                     /* declared parameter types */
+    int variadic;                                       /* last hidden param is the varargs list */
 } Func;
 
 static Func *funcs; static int nfunc;
@@ -794,8 +809,19 @@ static uint32_t const_idx(const char *s) {
     return (uint32_t)nconst++;
 }
 
+typedef struct { char name[64]; int fi; } NestedAlias;
+static NestedAlias g_nalias[32];
+static int g_nnalias = 0;
+static int g_nested_depth = 0;
+static int alias_lookup(const char *name) {
+    for (int i = g_nnalias - 1; i >= 0; i--)
+        if (strcmp(g_nalias[i].name, name) == 0) return g_nalias[i].fi;
+    return -1;
+}
 static int func_idx(const char *name) {
     int i;
+    int al = alias_lookup(name);
+    if (al >= 0) return al;
     char q[140];
     int qualify = (g_ns_active && !strstr(name, "::"));
     if (qualify) {
@@ -1011,6 +1037,8 @@ static int fnptr_sig_get(int ret, int n, const int *pt) {
 /* Look up an existing function by name without creating a forward entry. */
 static int func_find(const char *name) {
     int i;
+    int al = alias_lookup(name);
+    if (al >= 0) return al;
     char q[140];
     int qualify = (g_ns_active && !strstr(name, "::"));
     if (qualify) {
@@ -1053,6 +1081,40 @@ static int parse_fnptr_params(int *pts) {
     return np;
 }
 
+/* Resolve a name from an enclosing (outer) function: the variable is promoted
+ * to a hidden global that is initialised at the nested-function definition
+ * point, so the inner function can read/write it. */
+static int capture_global(const char *nm, int line, int *type_out, int *gidx_out) {
+    (void)line;
+    if (!g_outer_snap) return 0;
+    OuterSnap *sn = g_outer_snap;
+    for (int i = sn->n - 1; i >= 0; i--) {
+        if (sn->loc[i].name[0] == '\x01') continue;
+        if (strcmp(sn->loc[i].name, nm) != 0) continue;
+        if (sn->cap_gidx[i] < 0) {
+            char gn[96];
+            snprintf(gn, sizeof(gn), "__cap_%d_%.40s", sn->outer_fi, nm);
+            int gi = find_global(gn);
+            if (gi < 0) {
+                globals = (Global *)realloc(globals, sizeof(Global) * (size_t)(nglob + 1));
+                snprintf(globals[nglob].name, sizeof(globals[nglob].name), "%.63s", gn);
+                globals[nglob].type = sn->loc[i].type;
+                globals[nglob].sig = -1;
+                globals[nglob].idx = nglob;
+                globals[nglob].is_const = 0;
+                gi = nglob++;
+            }
+            sn->cap_gidx[i] = globals[gi].idx;
+            sn->cap_slot[i] = sn->loc[i].slot;
+            sn->cap_src_alias[i] = sn->loc[i].alias_gidx;
+            sn->cap_init[i] = 0;
+        }
+        if (type_out) *type_out = sn->loc[i].type;
+        if (gidx_out) *gidx_out = sn->cap_gidx[i];
+        return 1;
+    }
+    return 0;
+}
 /* Emit a load of a local or global variable; *type_out gets its declared type. */
 static void var_load(const char *nm, int line, int *type_out) {
     int li = find_local(nm);
@@ -1061,7 +1123,11 @@ static void var_load(const char *nm, int line, int *type_out) {
         emit1(OP_LOAD); emit16((uint16_t)locals[li].slot); *type_out = locals[li].type; return;
     }
     int gi = find_global(nm);
-    if (gi < 0) die(line, "undefined variable '%s'", nm);
+    if (gi < 0) {
+        int ct, cg;
+        if (capture_global(nm, line, &ct, &cg)) { emit1(OP_GLOAD); emit32((uint32_t)cg); *type_out = ct; return; }
+        die(line, "undefined variable '%s'", nm);
+    }
     emit1(OP_GLOAD); emit32((uint32_t)globals[gi].idx); *type_out = globals[gi].type;
 }
 static int var_type_of(const char *nm) {
@@ -1069,6 +1135,8 @@ static int var_type_of(const char *nm) {
     if (li >= 0) return locals[li].type;
     int gi = find_global(nm);
     if (gi >= 0) return globals[gi].type;
+    int ct, cg;
+    if (capture_global(nm, 0, &ct, &cg)) return ct;
     return 0;
 }
 static int var_is_const(const char *nm) {
@@ -1085,6 +1153,11 @@ static void var_store(const char *nm) {
         emit1(OP_STORE); emit16((uint16_t)locals[li].slot); return;
     }
     int gi = find_global(nm);
+    if (gi < 0) {
+        int ct, cg;
+        if (capture_global(nm, 0, &ct, &cg)) { emit1(OP_GSTORE); emit32((uint32_t)cg); return; }
+        die(0, "undefined variable '%s'", nm);
+    }
     emit1(OP_GSTORE); emit32((uint32_t)globals[gi].idx);
 }
 
@@ -1151,6 +1224,17 @@ static int parse_postfix_fields(int *t, const char *name, int line) {
     *t = vty; return 0;
 }
 
+static int has_top_comma(void) {
+    int d = 0;
+    for (int k = tpos; k < ntok; k++) {
+        Tok *t = &toks[k];
+        if (t->kind != TK_PUNCT) continue;
+        if (strcmp(t->text, "(") == 0) d++;
+        else if (strcmp(t->text, ")") == 0) { if (d == 0) return 0; d--; }
+        else if (strcmp(t->text, ",") == 0 && d == 0) return 1;
+    }
+    return 0;
+}
 static int parse_primary(int *t) {
     Tok *tk = cur();
     if (tk->kind == TK_KW && strcmp(tk->text, "true") == 0) {
@@ -1220,6 +1304,8 @@ static int parse_primary(int *t) {
         }
         int gi = find_global(anm);
         if (gi < 0) {
+            int ct, cg;
+            if (capture_global(anm, aln, &ct, &cg)) { emit1(OP_ADDR_GLOB); emit32((uint32_t)cg); *t = ptr_to(ct); return 0; }
             int ffi = func_find(anm);
             if (ffi >= 0) { emit_push_i64(ffi); *t = TY_FNPTR; return 0; }
             die(aln, "undefined variable '%s'", anm);
@@ -1403,6 +1489,67 @@ static int parse_primary(int *t) {
                 emit1(OP_CALLN); emit32((uint32_t)(is32 ? NAT_FFI_CALL_I32 : NAT_FFI_CALL));
                 *t = TY_INT; return 0;
             }
+            if (strcmp(name, "va_start") == 0) {
+                if (cur()->kind != TK_IDENT) die(line, "va_start expects a va_list variable");
+                char apn[64];
+                snprintf(apn, sizeof(apn), "%.63s", cur()->text);
+                next();
+                if (is_p(",")) { next(); int lt; if (parse_expr(&lt) < 0) return -1; }
+                expect(")");
+                emit1(OP_PUSH); emit32(0);
+                var_store(apn);
+                *t = TY_INT; return 0;
+            }
+            if (strcmp(name, "va_end") == 0) {
+                int lt;
+                if (parse_expr(&lt) < 0) return -1;
+                expect(")");
+                emit1(OP_POP);
+                emit1(OP_PUSH); emit32(0);
+                *t = TY_INT; return 0;
+            }
+            if (strcmp(name, "va_count") == 0 || strcmp(name, "va_len") == 0) {
+                int vh = find_local("\x01va");
+                if (vh < 0) die(line, "%s can only be used inside a variadic function", name);
+                expect(")");
+                emit1(OP_LOAD); emit16((uint16_t)locals[vh].slot);
+                emit1(OP_CALLN); emit32((uint32_t)NAT_LIST_LEN);
+                *t = TY_INT; return 0;
+            }
+            if (strcmp(name, "va_arg") == 0 || strcmp(name, "va_get") == 0) {
+                int vh = find_local("\x01va");
+                if (vh < 0) die(line, "%s can only be used inside a variadic function", name);
+                if (has_top_comma()) {
+                    if (cur()->kind != TK_IDENT) die(line, "%s expects a va_list variable", name);
+                    char apn[64];
+                    snprintf(apn, sizeof(apn), "%.63s", cur()->text);
+                    next();
+                    expect(",");
+                    int rt;
+                    if (is_kw("double")) { next(); rt = TY_FLOAT; }
+                    else if (is_kw("string")) { next(); rt = TY_STR; }
+                    else if (is_kw("int") || is_kw("char") || is_kw("long") || is_kw("short") || is_kw("unsigned") || is_kw("signed")) {
+                        while (is_kw("int") || is_kw("char") || is_kw("long") || is_kw("short") || is_kw("unsigned") || is_kw("signed")) next();
+                        rt = TY_INT;
+                    } else die(line, "%s type must be int, double or string", name);
+                    expect(")");
+                    int tmp;
+                    emit1(OP_LOAD); emit16((uint16_t)locals[vh].slot);
+                    var_load(apn, line, &tmp);
+                    emit1(OP_CALLN); emit32((uint32_t)NAT_LIST_GET);
+                    var_load(apn, line, &tmp);
+                    emit1(OP_PUSH); emit32(1);
+                    emit1(OP_ADD);
+                    var_store(apn);
+                    *t = rt; return 0;
+                }
+                emit1(OP_LOAD); emit16((uint16_t)locals[vh].slot);
+                int it;
+                if (parse_expr(&it) < 0) return -1;
+                expect(")");
+                emit1(OP_CALLN); emit32((uint32_t)NAT_LIST_GET);
+                *t = TY_INT; return 0;
+            }
             const Builtin *b = NULL;
             for (int i = 0; builtins[i].name; i++) if (strcmp(builtins[i].name, name) == 0) { b = &builtins[i]; break; }
             if (b) {
@@ -1464,6 +1611,54 @@ static int parse_primary(int *t) {
                 *t = fret; return 0;
             }
             int fi = func_idx(name);
+            if (funcs[fi].variadic) {
+                int fixed = funcs[fi].nparams - 1;
+                int aty[16];
+                for (int i = 0; i < fixed; i++) {
+                    if (i > 0) expect(",");
+                    int at;
+                    if (parse_expr(&at) < 0) return -1;
+                    if (i < 16) aty[i] = at;
+                }
+                int vtmp = hidden_slot("va", 0);
+                emit1(OP_CALLN); emit32((uint32_t)NAT_LIST_NEW);
+                emit1(OP_STORE); emit16((uint16_t)vtmp);
+                int first = 1;
+                if (fixed == 0) {
+                    if (!is_p(")")) {
+                        first = 0;
+                        emit1(OP_LOAD); emit16((uint16_t)vtmp);
+                        int at;
+                        if (parse_expr(&at) < 0) return -1;
+                        emit1(OP_CALLN); emit32((uint32_t)NAT_LIST_PUSH);
+                        emit1(OP_POP);
+                    }
+                }
+                (void)first;
+                while (is_p(",")) {
+                    next();
+                    emit1(OP_LOAD); emit16((uint16_t)vtmp);
+                    int at;
+                    if (parse_expr(&at) < 0) return -1;
+                    emit1(OP_CALLN); emit32((uint32_t)NAT_LIST_PUSH);
+                    emit1(OP_POP);
+                }
+                expect(")");
+                emit1(OP_LOAD); emit16((uint16_t)vtmp);
+                for (int i = 0; i < fixed && i < 16; i++) {
+                    int want = funcs[fi].ptypes[i], got = aty[i];
+                    int okc = (want == TY_INT) ? (got == TY_INT) :
+                              (want == TY_STR) ? (got == TY_STR) :
+                              (want == TY_SARR) ? (got == TY_SARR || got == TY_INT) :
+                              (got == want);
+                    if (!okc)
+                        die(line, "type mismatch in argument %d of '%s': expected %s, got %s", i + 1, name, tyname(want), tyname(got));
+                }
+                emit1(OP_CALL); emit32((uint32_t)fi);
+                emit_try_err_check();
+                *t = funcs[fi].rettype ? funcs[fi].rettype : TY_INT;
+                return 0;
+            }
             int n = 0, aty[16];
             if (!is_p(")")) {
                 for (;;) {
@@ -1547,12 +1742,18 @@ static int parse_primary(int *t) {
         else {
             int gi = find_global(name);
             if (gi < 0) {
+                int ct, cg;
+                if (capture_global(name, line, &ct, &cg)) {
+                    emit1(OP_GLOAD); emit32((uint32_t)cg); vty = ct;
+                    goto ident_done;
+                }
                 int ffi = func_find(name);
                 if (ffi >= 0) { emit_push_i64(ffi); *t = TY_FNPTR; return 0; }
                 die(line, "undefined identifier '%s'", name);
             }
             emit1(OP_GLOAD); emit32((uint32_t)globals[gi].idx); vty = globals[gi].type;
         }
+ident_done:
         *t = vty;
         return parse_postfix_fields(t, name, line);
     }
@@ -2894,6 +3095,108 @@ static void parse_stmt(void) {
         if (g_try_nj[g_try_cur - 1] < TRY_MAX_JUMPS) g_try_jmps[g_try_cur - 1][g_try_nj[g_try_cur - 1]++] = j;
     }
 }
+static int nested_func_start(void) {
+    int k = tpos;
+    Tok *t0 = &toks[k];
+    if (t0->kind == TK_KW) {
+        const char *kw = t0->text;
+        int isty = (!strcmp(kw, "int") || !strcmp(kw, "void") || !strcmp(kw, "double") || !strcmp(kw, "string") ||
+                    !strcmp(kw, "bool") || !strcmp(kw, "char") || !strcmp(kw, "long") || !strcmp(kw, "short") ||
+                    !strcmp(kw, "unsigned") || !strcmp(kw, "signed") || !strcmp(kw, "list") || !strcmp(kw, "map") ||
+                    !strcmp(kw, "const") || !strcmp(kw, "static") || !strcmp(kw, "inline"));
+        if (strcmp(kw, "struct") == 0 || strcmp(kw, "union") == 0) {
+            if (toks[k + 1].kind != TK_IDENT) return 0;
+            k += 2;
+        } else if (!isty) return 0;
+        else {
+            while (toks[k].kind == TK_KW && (!strcmp(toks[k].text, "int") || !strcmp(toks[k].text, "char") ||
+                   !strcmp(toks[k].text, "long") || !strcmp(toks[k].text, "short") || !strcmp(toks[k].text, "unsigned") ||
+                   !strcmp(toks[k].text, "signed") || !strcmp(toks[k].text, "const") || !strcmp(toks[k].text, "static") ||
+                   !strcmp(toks[k].text, "inline"))) k++;
+        }
+    } else if (t0->kind == TK_IDENT && find_type_alias(t0->text) >= 0) {
+        k++;
+    } else return 0;
+    while (toks[k].kind == TK_PUNCT && strcmp(toks[k].text, "*") == 0) k++;
+    if (toks[k].kind != TK_IDENT) return 0;
+    if (toks[k + 1].kind != TK_PUNCT || strcmp(toks[k + 1].text, "(") != 0) return 0;
+    int depth = 0, j = k + 1;
+    while (j < ntok && toks[j].kind != TK_EOF) {
+        if (toks[j].kind == TK_PUNCT && strcmp(toks[j].text, "(") == 0) depth++;
+        else if (toks[j].kind == TK_PUNCT && strcmp(toks[j].text, ")") == 0) { depth--; if (depth == 0) break; }
+        j++;
+    }
+    if (j + 1 < ntok && toks[j + 1].kind == TK_PUNCT && toks[j + 1].text[0] == '{') return 1;
+    return 0;
+}
+
+static void parse_function(int rettype);
+static int g_nested_counter = 0;
+static void parse_nested_func(void) {
+    int line = cur()->line;
+    while (is_kw("static") || is_kw("inline")) next();
+    int retty = parse_type();
+    if (cur()->kind != TK_IDENT) die(line, "expected nested function name");
+    char plain[64];
+    snprintf(plain, sizeof(plain), "%.63s", cur()->text);
+    int ofi = g_out ? (int)(g_out - funcs) : -1;
+    char mangled[160];
+    snprintf(mangled, sizeof(mangled), "__nested_%d_%d_%s", ofi, g_nested_counter++, plain);
+    int nfi = func_idx(mangled);
+    if (g_nnalias >= 32) die(line, "too many nested functions");
+    snprintf(g_nalias[g_nnalias].name, 64, "%s", plain);
+    g_nalias[g_nnalias].fi = nfi;
+    g_nnalias++;
+    /* save outer parser state */
+    Func saved = *g_out;
+    static Local saved_locals[256];
+    memcpy(saved_locals, locals, sizeof(locals));
+    static int saved_scope[256];
+    memcpy(saved_scope, g_scope, sizeof(g_scope));
+    static Loop saved_loops[32];
+    memcpy(saved_loops, loops, sizeof(loops));
+    int saved_nlocals = nlocals, saved_max = g_max_locals, saved_scope_cur = g_scope_cur;
+    int saved_try = g_try_cur, saved_nloop = nloop, saved_ret = g_cur_ret;
+    int saved_nl = g_nlabels, saved_ng = g_ngotos;
+    LabelDef *sl = (LabelDef *)malloc(sizeof(LabelDef) * (size_t)(saved_nl ? saved_nl : 1));
+    GotoFix *sg = (GotoFix *)malloc(sizeof(GotoFix) * (size_t)(saved_ng ? saved_ng : 1));
+    memcpy(sl, g_labels, sizeof(LabelDef) * (size_t)saved_nl);
+    memcpy(sg, g_gotos, sizeof(GotoFix) * (size_t)saved_ng);
+    OuterSnap snap;
+    memset(&snap, 0, sizeof(snap));
+    snap.n = nlocals;
+    memcpy(snap.loc, locals, sizeof(Local) * 256);
+    snap.outer_fi = ofi;
+    for (int i = 0; i < 256; i++) snap.cap_gidx[i] = -1;
+    OuterSnap *prev_snap = g_outer_snap;
+    g_outer_snap = &snap;
+    g_nested_depth++;
+    parse_function(retty);
+    g_nested_depth--;
+    g_outer_snap = prev_snap;
+    /* restore outer function & parser state */
+    funcs[ofi] = saved;
+    g_out = &funcs[ofi];
+    memcpy(locals, saved_locals, sizeof(locals));
+    memcpy(g_scope, saved_scope, sizeof(g_scope));
+    memcpy(loops, saved_loops, sizeof(loops));
+    nlocals = saved_nlocals; g_max_locals = saved_max; g_scope_cur = saved_scope_cur;
+    g_try_cur = saved_try; nloop = saved_nloop; g_cur_ret = saved_ret;
+    g_nlabels = saved_nl; g_ngotos = saved_ng;
+    memcpy(g_labels, sl, sizeof(LabelDef) * (size_t)saved_nl);
+    memcpy(g_gotos, sg, sizeof(GotoFix) * (size_t)saved_ng);
+    free(sl); free(sg);
+    /* emit capture initialisers into outer code and redirect outer locals */
+    for (int i = 0; i < snap.n && i < 256; i++) {
+        if (snap.cap_gidx[i] < 0) continue;
+        if (snap.cap_src_alias[i] >= 0) { emit1(OP_GLOAD); emit32((uint32_t)snap.cap_src_alias[i]); }
+        else { emit1(OP_LOAD); emit16((uint16_t)snap.cap_slot[i]); }
+        emit1(OP_GSTORE); emit32((uint32_t)snap.cap_gidx[i]);
+        locals[i].alias_gidx = snap.cap_gidx[i];
+        locals[i].used = 1;
+    }
+}
+
 static void parse_stmt_inner(void) {
     int line = cur()->line;
     mark_line(line);
@@ -2928,6 +3231,7 @@ static void parse_stmt_inner(void) {
     }
     if (is_kw("try")) { parse_try_stmt(); return; }
     if (is_p("{")) { parse_block(); return; }
+    if (nested_func_start()) { parse_nested_func(); return; }
     if (is_kw("int") || is_kw("string") || is_kw("bool") || is_kw("strings") || is_kw("const") || is_kw("double") || is_kw("list") || is_kw("map") || is_kw("void") || is_kw("char") || is_kw("long") || is_kw("short") || is_kw("unsigned") || is_kw("signed") || is_kw("struct") || is_kw("union") || is_kw("static") || stmt_starts_struct_decl()) { parse_decl(); return; }
     if (is_kw("if")) {
         next(); expect("(");
@@ -3200,6 +3504,8 @@ static void parse_block(void) {
 /* ---------------- top level ---------------- */
 static void parse_function(int rettype) {
     int line = cur()->line;
+    int top_level = (g_nested_depth == 0);
+    if (top_level) g_nnalias = 0;
     if (cur()->kind != TK_IDENT) die(cur()->line, "expected function name");
     char name[64];
     strncpy(name, cur()->text, 63); name[63] = 0;
@@ -3215,11 +3521,13 @@ static void parse_function(int rettype) {
     g_nlabels = 0;
     g_ngotos = 0;
     int nparams = 0;
+    int variadic = 0;
     if (!is_p(")")) {
         if (is_kw("void") && peek(1)->kind == TK_PUNCT && strcmp(peek(1)->text, ")") == 0) {
             next(); /* `f(void)` = no parameters */
         } else {
             for (;;) {
+                if (is_p("...")) { next(); variadic = 1; break; }
                 int ty = parse_type();
                 int psig = -1;
                 if (is_p("(") && peek(1)->kind == TK_PUNCT && strcmp(peek(1)->text, "*") == 0 &&
@@ -3268,6 +3576,15 @@ static void parse_function(int rettype) {
         }
     }
     expect(")");
+    if (variadic) {
+        funcs[fi].variadic = 1;
+        if (nparams >= 16) die(line, "too many parameters for variadic function");
+        int slot = add_local("\x01va", TY_LIST, line);
+        locals[slot].used = 1;
+        if (slot != nparams) die(line, "internal param slot mismatch");
+        if (nparams < 16) funcs[fi].ptypes[nparams] = TY_LIST;
+        nparams++;
+    }
     if (strcmp(name, "main") == 0 && nparams > 0)
         die(line, "main must not take parameters (use arg_count()/arg_get(i))");
     g_cur_ret = rettype;
@@ -3304,6 +3621,7 @@ static void parse_function(int rettype) {
     if (strcmp(name, "main") == 0) saw_main = fi;
     g_out = NULL;
     g_cur_ret = TY_INT;
+    if (top_level) g_nnalias = 0;
 }
 
 static void parse_global(int ty) {
@@ -3662,6 +3980,11 @@ int main(int argc, char **argv) {
     }
     tokenize(src);
     free(src);
+    add_type_alias("va_list", TY_INT, 0);
+    add_type_alias("size_t", TY_INT, 0);
+    add_type_alias("int64_t", TY_INT, 0);
+    add_type_alias("uint64_t", TY_INT, 0);
+    add_type_alias("ssize_t", TY_INT, 0);
 
     while (cur()->kind != TK_EOF) {
         if (is_kw("struct")) { parse_struct_def(); continue; }

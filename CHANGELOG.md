@@ -1,5 +1,15 @@
 # Changelog
 
+## v2.9.0
+
+- **可变参数函数（`...`）**：`int f(int n, ...)` 与 `int f(...)`；调用点把额外实参打包成隐藏 list 传入。
+  提供 `va_list`（预定义 typedef）、`va_start(ap, last)`、`va_end(ap)`、`va_arg(ap, int|double|string)`（C 风格，自动推进游标），
+  以及便捷接口 `va_count()`、`va_arg(i)`/`va_get(i)`；tokenizer 新增 `...` 记号。三后端一致。
+- **嵌套函数**：函数体内定义函数（可递归、可访问外层局部变量），外层变量通过捕获提升为隐藏全局
+  （定义点自动初始化、内外层读写共享）；支持 `static`/`inline` 前缀与 typedef 返回类型。
+- 预定义常用 typedef 别名：`va_list`、`size_t`、`ssize_t`、`int64_t`、`uint64_t`。
+- 新增 `tests/cases/varargs.cy`（varargs + 嵌套函数/捕获/递归），总测试 102 项全过。
+
 ## v2.8.0
 
 C 兼容层集中补齐（豆包 28 项清单中的 typedef / struct_recursive 及多项 C 语法糖）。
