@@ -1,5 +1,15 @@
 # Changelog
 
+## v2.10.0
+
+补齐豆包 28 项清单最后两项（multiret、generic），清单 10 项缺口全部关闭。
+
+- **多返回值**：返回类型 `(T1, T2, …)` 或 `T1, T2, …` 声明的函数；`return (a, b);` 构造元组（运行期为 list 句柄）；
+  解构赋值 `q, r = f();`、`(q, r) = f();`；`tuple t = f();` 类型与变量。三后端一致。
+- **C11 `_Generic`**：`_Generic(ctrl, int: e1, double: e2, string: e3, default: e4)` 按控制表达式的静态类型选择分支
+  （未选中的分支只跳过不求值、不生成代码）；`char` 与 `int` 同一类型；无匹配无 default 编译报错。
+- 新增 `tests/cases/multiret_generic.cy`（多返回值 + 解构 + `_Generic`），总测试 103 项全过。
+
 ## v2.9.0
 
 - **可变参数函数（`...`）**：`int f(int n, ...)` 与 `int f(...)`；调用点把额外实参打包成隐藏 list 传入。

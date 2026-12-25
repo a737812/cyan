@@ -375,6 +375,16 @@ int main() {
   嵌套函数引用外层函数的局部变量时会自动做**捕获提升**（外层局部被提升为隐藏全局，在定义点初始化，
   内外层共享读写）；支持 `static`/`inline` 前缀与 typedef 返回类型。
 
+## 9.w 多返回值与 `_Generic`
+
+- **多返回值**：函数返回类型写成 `(int, int)` 或 `int, int`（至少两个类型），
+  `return (a, b);` 返回元组（运行期是一个隐藏 `list` 句柄）；调用后可用
+  `q, r = divmod(17, 5);` 或 `(q, r) = divmod(17, 5);` 解构到已有变量（也支持 `tuple t = divmod(...);` 后再 `(a, b) = t;`）。
+  元组元素顺序与 `return` 列表一致，元素类型不做静态检查（按 64 位值传递，`double` 保持位模式）。
+- **C11 `_Generic` 选择**：`_Generic(expr, int: e1, double: e2, string: e3, default: e4)`，
+  按控制表达式的静态类型（`int`/`double`/`string`/结构体/typedef 等）只编译并求值匹配分支；
+  `char` 与 `int` 视为同一类型；没有匹配且无 `default` 时编译期报错。
+
 ## 10. 编译器容量
 
 下表是当前实现的资源容量（超出时编译期给出明确诊断，可按需调整重编）：

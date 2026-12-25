@@ -14,7 +14,7 @@ typedef struct { int kind; char text[256]; long long val; int line; int is_float
 static Tok *toks; static int ntok, tpos;
 
 static const char *keywords[] = { "int", "string", "void", "if", "else", "while", "for",
-    "return", "break", "continue", "goto", "do", "switch", "case", "default",
+    "return", "break", "continue", "goto", "do", "switch", "case", "default", "tuple",
     "typedef", "inline", "char", "long", "short", "unsigned", "signed", "union",
     "bool", "const", "strings", "true", "false", "struct", "double", "list", "map", "try", "catch", "namespace", "enum", "static", NULL };
 
@@ -531,7 +531,7 @@ static void expect(const char *s) {
 }
 
 /* ---------------- types & symbols ---------------- */
-enum { TY_INT = 1, TY_STR = 2, TY_VOID = 3, TY_SARR = 4, TY_FLOAT = 5, TY_LIST = 6, TY_FARR = 7, TY_FNPTR = 8, TY_MAP = 9 }; /* TY_SARR = strings, TY_FARR = doubles */
+enum { TY_INT = 1, TY_STR = 2, TY_VOID = 3, TY_SARR = 4, TY_FLOAT = 5, TY_LIST = 6, TY_FARR = 7, TY_FNPTR = 8, TY_MAP = 9, TY_TUPLE = 10 }; /* TY_SARR = strings, TY_FARR = doubles */
 #define TY_STRUCT_BASE 100    /* struct types: TY_STRUCT_BASE + struct index */
 #define TY_PTR_BASE 1000      /* pointer types: TY_PTR_BASE + pointee type */
 #define TY_STRUCTARR_BASE 20000 /* arrays of struct handles: TY_STRUCTARR_BASE + struct index */
@@ -1000,6 +1000,7 @@ static const char *tyname(int ty) {
     if (ty == TY_FARR) return "double[]";
     if (ty == TY_FNPTR) return "fnptr";
     if (ty == TY_MAP) return "map";
+    if (ty == TY_TUPLE) return "tuple";
     char *b = bufs[bi++ & 7];
     if (is_structarr_ty(ty) && structarr_of(ty) < g_nstructs) {
         snprintf(b, 128, "struct %s[]", g_structs[structarr_of(ty)].name);
@@ -1257,6 +1258,33 @@ static int parse_primary(int *t) {
     if (is_p("(")) {
         next();
         if (parse_expr(t) < 0) return -1;
+        if (is_p(",")) {
+            /* tuple literal: (e0, e1, ...) -> list handle, type tuple */
+            static int tupcnt = 0;
+            char tag1[24], tag2[24];
+            snprintf(tag1, sizeof(tag1), "tupl%d", tupcnt++);
+            snprintf(tag2, sizeof(tag2), "tupl%d", tupcnt++);
+            int t1 = hidden_slot(tag1, 0), t2 = hidden_slot(tag2, 0);
+            emit1(OP_STORE); emit16((uint16_t)t1);
+            emit1(OP_CALLN); emit32((uint32_t)NAT_LIST_NEW);
+            emit1(OP_STORE); emit16((uint16_t)t2);
+            emit1(OP_LOAD); emit16((uint16_t)t2);
+            emit1(OP_LOAD); emit16((uint16_t)t1);
+            emit1(OP_CALLN); emit32((uint32_t)NAT_LIST_PUSH);
+            emit1(OP_POP);
+            while (is_p(",")) {
+                next();
+                emit1(OP_LOAD); emit16((uint16_t)t2);
+                int rt;
+                if (parse_expr(&rt) < 0) return -1;
+                emit1(OP_CALLN); emit32((uint32_t)NAT_LIST_PUSH);
+                emit1(OP_POP);
+            }
+            expect(")");
+            emit1(OP_LOAD); emit16((uint16_t)t2);
+            *t = TY_TUPLE;
+            return 0;
+        }
         expect(")");
         return 0;
     }
@@ -1488,6 +1516,40 @@ static int parse_primary(int *t) {
                 for (int i = na; i < 6; i++) { emit1(OP_PUSH); emit32(0); }
                 emit1(OP_CALLN); emit32((uint32_t)(is32 ? NAT_FFI_CALL_I32 : NAT_FFI_CALL));
                 *t = TY_INT; return 0;
+            }
+            if (strcmp(name, "_Generic") == 0) {
+                Func *fo = out();
+                uint32_t save_len = fo->len;
+                int ct;
+                if (parse_expr(&ct) < 0) return -1;
+                fo->len = save_len; /* discard the control expression's code */
+                expect(",");
+                int chosen = 0, result = TY_INT;
+                while (!is_p(")")) {
+                    int isdef = 0, mt = -1;
+                    if (is_kw("default")) { next(); isdef = 1; }
+                    else mt = parse_type();
+                    expect(":");
+                    if (!chosen && (isdef || mt == ct)) {
+                        if (parse_expr(&result) < 0) return -1;
+                        chosen = 1;
+                    } else {
+                        int depth = 0;
+                        while (cur()->kind != TK_EOF) {
+                            if (is_p("(") || is_p("[") || is_p("{")) depth++;
+                            else if (is_p(")") && depth == 0) break;
+                            else if ((is_p(")") || is_p("]") || is_p("}")) && depth > 0) depth--;
+                            else if (is_p(",") && depth == 0) break;
+                            next();
+                        }
+                    }
+                    if (is_p(",")) { next(); continue; }
+                    break;
+                }
+                expect(")");
+                if (!chosen) die(line, "_Generic: no matching association and no default");
+                *t = result;
+                return 0;
             }
             if (strcmp(name, "va_start") == 0) {
                 if (cur()->kind != TK_IDENT) die(line, "va_start expects a va_list variable");
@@ -1981,6 +2043,7 @@ static int parse_type(void) {
     else if (is_kw("strings")) { next(); t = TY_SARR; }
     else if (is_kw("list")) { next(); t = TY_LIST; }
     else if (is_kw("map")) { next(); t = TY_MAP; }
+    else if (is_kw("tuple")) { next(); t = TY_TUPLE; }
     else if (is_kw("char")) { next(); t = TY_INT; }
     else if (is_kw("short") || is_kw("long") || is_kw("unsigned") || is_kw("signed")) {
         while (is_kw("short") || is_kw("long") || is_kw("unsigned") || is_kw("signed") || is_kw("int") || is_kw("char")) next();
@@ -2411,6 +2474,20 @@ static void parse_decl(void) {
                 if (et != TY_MAP) die(line, "type mismatch in initializer of '%s': map vs %s", name, tyname(et));
             } else {
                 emit1(OP_CALLN); emit32((uint32_t)NAT_MAP_NEW);
+            }
+            emit1(OP_STORE); emit16((uint16_t)slot);
+            if (is_p(",")) { next(); continue; }
+            break;
+        }
+        if (ty == TY_TUPLE) {
+            if (is_p("[")) die(line, "tuple variables cannot be sized with []");
+            if (is_p("=")) {
+                next();
+                int et;
+                if (parse_expr(&et) < 0) return;
+                if (et != TY_TUPLE && et != TY_LIST) die(line, "type mismatch in initializer of '%s': tuple vs %s", name, tyname(et));
+            } else {
+                emit1(OP_PUSH); emit32(0);
             }
             emit1(OP_STORE); emit16((uint16_t)slot);
             if (is_p(",")) { next(); continue; }
@@ -3197,6 +3274,58 @@ static void parse_nested_func(void) {
     }
 }
 
+static int is_tuple_assign_start(void) {
+    int k = tpos, paren = 0;
+    if (toks[k].kind == TK_PUNCT && strcmp(toks[k].text, "(") == 0) { paren = 1; k++; }
+    if (toks[k].kind != TK_IDENT) return 0;
+    k++;
+    int cnt = 1;
+    while (toks[k].kind == TK_PUNCT && strcmp(toks[k].text, ",") == 0) {
+        k++;
+        if (toks[k].kind != TK_IDENT) return 0;
+        k++; cnt++;
+    }
+    if (cnt < 2) return 0;
+    if (paren) {
+        if (!(toks[k].kind == TK_PUNCT && strcmp(toks[k].text, ")") == 0)) return 0;
+        k++;
+    }
+    return toks[k].kind == TK_PUNCT && strcmp(toks[k].text, "=") == 0;
+}
+static void parse_tuple_assign(void) {
+    int line = cur()->line;
+    int paren = 0;
+    if (is_p("(")) { paren = 1; next(); }
+    char names[16][64];
+    int n = 0;
+    for (;;) {
+        if (cur()->kind != TK_IDENT) die(line, "expected variable name in multiple assignment");
+        if (var_type_of(cur()->text) == 0) die(line, "undefined variable '%s' in multiple assignment", cur()->text);
+        if (n < 16) snprintf(names[n], 64, "%.63s", cur()->text);
+        n++;
+        next();
+        if (is_p(",")) { next(); continue; }
+        break;
+    }
+    if (paren) expect(")");
+    expect("=");
+    int et;
+    if (parse_expr(&et) < 0) return;
+    expect(";");
+    if (et != TY_TUPLE && et != TY_LIST) die(line, "multiple assignment requires a tuple return value (got %s)", tyname(et));
+    static int tacnt = 0;
+    char tag[24];
+    snprintf(tag, sizeof(tag), "tass%d", tacnt++);
+    int tmp = hidden_slot(tag, 0);
+    emit1(OP_STORE); emit16((uint16_t)tmp);
+    for (int i = 0; i < n && i < 16; i++) {
+        emit1(OP_LOAD); emit16((uint16_t)tmp);
+        emit1(OP_PUSH); emit32((uint32_t)i);
+        emit1(OP_CALLN); emit32((uint32_t)NAT_LIST_GET);
+        var_store(names[i]);
+    }
+}
+
 static void parse_stmt_inner(void) {
     int line = cur()->line;
     mark_line(line);
@@ -3232,7 +3361,8 @@ static void parse_stmt_inner(void) {
     if (is_kw("try")) { parse_try_stmt(); return; }
     if (is_p("{")) { parse_block(); return; }
     if (nested_func_start()) { parse_nested_func(); return; }
-    if (is_kw("int") || is_kw("string") || is_kw("bool") || is_kw("strings") || is_kw("const") || is_kw("double") || is_kw("list") || is_kw("map") || is_kw("void") || is_kw("char") || is_kw("long") || is_kw("short") || is_kw("unsigned") || is_kw("signed") || is_kw("struct") || is_kw("union") || is_kw("static") || stmt_starts_struct_decl()) { parse_decl(); return; }
+    if (is_tuple_assign_start()) { parse_tuple_assign(); return; }
+    if (is_kw("int") || is_kw("string") || is_kw("bool") || is_kw("strings") || is_kw("const") || is_kw("double") || is_kw("list") || is_kw("map") || is_kw("void") || is_kw("tuple") || is_kw("char") || is_kw("long") || is_kw("short") || is_kw("unsigned") || is_kw("signed") || is_kw("struct") || is_kw("union") || is_kw("static") || stmt_starts_struct_decl()) { parse_decl(); return; }
     if (is_kw("if")) {
         next(); expect("(");
         int t;
@@ -3276,7 +3406,7 @@ static void parse_stmt_inner(void) {
         int saved_fn = nlocals;
         g_scope_cur++;
         next(); expect("(");
-        if (is_kw("int") || is_kw("string") || is_kw("bool") || is_kw("strings") || is_kw("const") || is_kw("double") || is_kw("list") || is_kw("map") || is_kw("void") || is_kw("char") || is_kw("long") || is_kw("short") || is_kw("unsigned") || is_kw("signed") || is_kw("struct") || is_kw("union") || is_kw("static")) parse_decl();
+        if (is_kw("int") || is_kw("string") || is_kw("bool") || is_kw("strings") || is_kw("const") || is_kw("double") || is_kw("list") || is_kw("map") || is_kw("void") || is_kw("char") || is_kw("long") || is_kw("short") || is_kw("unsigned") || is_kw("signed") || is_kw("tuple") || is_kw("struct") || is_kw("union") || is_kw("static")) parse_decl();
         else if (!is_p(";")) { if (!try_parse_assign()) { int t; parse_expr(&t); emit1(OP_POP); } expect(";"); }
         else expect(";");
         uint32_t top = here();
@@ -3447,6 +3577,7 @@ static void parse_stmt_inner(void) {
                 int okc = (g_cur_ret == TY_INT) ? (t == TY_INT) :
                           (g_cur_ret == TY_STR) ? (t == TY_STR) :
                           (g_cur_ret == TY_SARR) ? (t == TY_SARR || t == TY_INT) :
+                          (g_cur_ret == TY_TUPLE) ? (t == TY_TUPLE || t == TY_LIST) :
                           (t == g_cur_ret);
                 if (!okc) die(line, "type mismatch in return: expected %s, got %s", tyname(g_cur_ret), tyname(t));
             }
@@ -3502,6 +3633,13 @@ static void parse_block(void) {
 }
 
 /* ---------------- top level ---------------- */
+/* Multiple-return function header: `(int, int) f(...)` or `int, int f(...)`.
+ * The function returns a tuple (a list handle allocated at each return). */
+static void finish_multiret_header(void) {
+    /* current token is the function name (after the return-type list) */
+    parse_function(TY_TUPLE);
+}
+
 static void parse_function(int rettype) {
     int line = cur()->line;
     int top_level = (g_nested_depth == 0);
@@ -3858,7 +3996,24 @@ static void parse_namespace(void) {
         if (is_kw("namespace")) { parse_namespace(); continue; }
         if (is_kw("typedef")) { parse_typedef(); continue; }
         if (is_kw("inline")) { next(); continue; }
+        if (is_p("(")) {
+            /* (T1, T2) name(...) { ... } */
+            next();
+            int cnt = 0;
+            for (;;) { parse_type(); cnt++; if (is_p(",")) { next(); continue; } break; }
+            expect(")");
+            if (cnt < 2) die(cur()->line, "multiple return type list needs at least two types");
+            finish_multiret_header();
+            continue;
+        }
         int ty = parse_type();
+        if (is_p(",")) {
+            int cnt = 1;
+            while (is_p(",")) { next(); parse_type(); cnt++; }
+            if (cnt < 2) die(cur()->line, "multiple return type list needs at least two types");
+            finish_multiret_header();
+            continue;
+        }
         if (peek(1)->kind == TK_PUNCT && strcmp(peek(1)->text, "(") == 0) {
             parse_function(ty);
         } else {
@@ -3993,7 +4148,24 @@ int main(int argc, char **argv) {
         if (is_kw("namespace")) { parse_namespace(); continue; }
         if (is_kw("typedef")) { parse_typedef(); continue; }
         if (is_kw("inline")) { next(); continue; }
+        if (is_p("(")) {
+            /* (T1, T2) name(...) { ... } */
+            next();
+            int cnt = 0;
+            for (;;) { parse_type(); cnt++; if (is_p(",")) { next(); continue; } break; }
+            expect(")");
+            if (cnt < 2) die(cur()->line, "multiple return type list needs at least two types");
+            finish_multiret_header();
+            continue;
+        }
         int ty = parse_type();
+        if (is_p(",")) {
+            int cnt = 1;
+            while (is_p(",")) { next(); parse_type(); cnt++; }
+            if (cnt < 2) die(cur()->line, "multiple return type list needs at least two types");
+            finish_multiret_header();
+            continue;
+        }
         if (peek(1)->kind == TK_PUNCT && strcmp(peek(1)->text, "(") == 0) {
             parse_function(ty);
         } else {
