@@ -1876,7 +1876,6 @@ static void parse_decl(void) {
     if (is_kw("static")) { is_static = 1; next(); }
     int ty = parse_type();
     int decl_const = g_type_const;
-    if (ty == TY_VOID) die(line, "variable cannot be void");
     /* C-style function-pointer declarator: ret (*name)(params) */
     if (is_p("(") && peek(1)->kind == TK_PUNCT && strcmp(peek(1)->text, "*") == 0 &&
         peek(2)->kind == TK_IDENT && peek(3)->kind == TK_PUNCT && strcmp(peek(3)->text, ")") == 0) {
@@ -1932,6 +1931,7 @@ static void parse_decl(void) {
         expect(";");
         return;
     }
+    if (ty == TY_VOID) die(line, "variable cannot be void");
     for (;;) {
         if (cur()->kind != TK_IDENT) die(cur()->line, "expected identifier in declaration");
         char name[64];
@@ -2758,7 +2758,7 @@ static void parse_stmt_inner(void) {
     mark_line(line);
     if (is_kw("try")) { parse_try_stmt(); return; }
     if (is_p("{")) { parse_block(); return; }
-    if (is_kw("int") || is_kw("string") || is_kw("bool") || is_kw("strings") || is_kw("const") || is_kw("double") || is_kw("list") || is_kw("map") || is_kw("static") || stmt_starts_struct_decl()) { parse_decl(); return; }
+    if (is_kw("int") || is_kw("string") || is_kw("bool") || is_kw("strings") || is_kw("const") || is_kw("double") || is_kw("list") || is_kw("map") || is_kw("void") || is_kw("static") || stmt_starts_struct_decl()) { parse_decl(); return; }
     if (is_kw("if")) {
         next(); expect("(");
         int t;
@@ -2802,7 +2802,7 @@ static void parse_stmt_inner(void) {
         int saved_fn = nlocals;
         g_scope_cur++;
         next(); expect("(");
-        if (is_kw("int") || is_kw("string") || is_kw("bool") || is_kw("strings") || is_kw("const") || is_kw("double") || is_kw("list") || is_kw("map") || is_kw("static")) parse_decl();
+        if (is_kw("int") || is_kw("string") || is_kw("bool") || is_kw("strings") || is_kw("const") || is_kw("double") || is_kw("list") || is_kw("map") || is_kw("void") || is_kw("static")) parse_decl();
         else if (!is_p(";")) { if (!try_parse_assign()) { int t; parse_expr(&t); emit1(OP_POP); } expect(";"); }
         else expect(";");
         uint32_t top = here();
