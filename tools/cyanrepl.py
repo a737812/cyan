@@ -146,7 +146,7 @@ def main():
     r = Repl()
     interactive = sys.stdin.isatty()
     if interactive:
-        print("Cyan REPL (v2.7.0) — :help for commands, :quit to exit")
+        print("Cyan REPL (v2.12.0) — :help for commands, :quit to exit")
     while True:
         try:
             line = input("cyan> " if interactive else "")

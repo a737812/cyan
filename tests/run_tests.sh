@@ -254,6 +254,24 @@ if command -v python3 >/dev/null 2>&1 && [ -z "$RUN" ]; then
     fi
 fi
 
+# ---- process exit status follows main()'s low 8 bits on every backend ----
+T="$TMP/exitcode"; mkdir -p "$T"
+printf 'int main() { print("ok"); return 7; }\n' > "$T/m.cy"
+if "$BIN/cyanc" "$T/m.cy" -I "$ROOT/lib/std" -o "$T/m.cyb" >/dev/null 2>&1; then
+    if "$BIN/cyanvm" "$T/m.cyb" >/dev/null 2>&1; then rc_vm=0; else rc_vm=$?; fi
+    rc_aot=7
+    if [ "$HAVE_AOT" = 1 ]; then
+        if "$BIN/cyanaot" "$T/m.cyb" -o "$T/m.bin" >/dev/null 2>&1; then
+            if "$T/m.bin" >/dev/null 2>&1; then rc_aot=0; else rc_aot=$?; fi
+        else
+            rc_aot=99
+        fi
+    fi
+    if [ "$rc_vm" = 7 ] && [ "$rc_aot" = 7 ]; then ok; echo "  ok   main() return value becomes exit status (vm + aot)"; else bad "exit status vm=$rc_vm aot=$rc_aot"; fi
+else
+    bad "exit status compile"
+fi
+
 echo
 echo "passed: $pass   failed: $fail   (aot skipped for $skip cases)"
 [ "$fail" = 0 ]

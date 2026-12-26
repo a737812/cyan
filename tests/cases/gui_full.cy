@@ -5,6 +5,11 @@ int main() {
     print(gui_text_width("abc", 2));
     print(gui_text_width("abc", 0));
     print(gui_text_width("", 5));
+    print(gui_text_width("中", 1));
+    print(gui_text_width("中文", 1));
+    print(gui_text_width("中a", 1));
+    print(str_len(gc_stats()) > 0);
+    print(gc_trim() == 0 || gc_trim() == 1);
     print(gui_text_height(1));
     print(gui_text_height(2));
     print(gui_text_height(0));
@@ -40,6 +45,10 @@ int main() {
     print(gui_input(0, 0, 100, 30, "abc"));
     print(gui_fullscreen(0));
     print(gui_fullscreen(1));
+    print(gui_resized());
+    print(gui_focused());
+    print(gui_focus_gained());
+    print(gui_focus_lost());
     print(gui_poll());
     return 0;
 }

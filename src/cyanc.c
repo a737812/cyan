@@ -974,6 +974,12 @@ static const Builtin builtins[] = {
     { "gui_ellipse", NAT_GUI_ELLIPSE, 5, TY_INT, {TY_INT, TY_INT, TY_INT, TY_INT, TY_INT} },
     { "gui_ellipse_line", NAT_GUI_ELLIPSE_LINE, 5, TY_INT, {TY_INT, TY_INT, TY_INT, TY_INT, TY_INT} },
     { "gui_text_height", NAT_GUI_TEXT_HEIGHT, 1, TY_INT, {TY_INT} },
+    { "gc_stats",   NAT_GC_STATS,   0, TY_STR,  {0} },
+    { "gc_trim",    NAT_GC_TRIM,    0, TY_INT,  {0} },
+    { "gui_resized", NAT_GUI_RESIZED, 0, TY_INT, {0} },
+    { "gui_focused", NAT_GUI_FOCUSED, 0, TY_INT, {0} },
+    { "gui_focus_gained", NAT_GUI_FOCUS_GAINED, 0, TY_INT, {0} },
+    { "gui_focus_lost", NAT_GUI_FOCUS_LOST, 0, TY_INT, {0} },
     { NULL, 0, 0, 0, {0} }
 };
 
@@ -4107,6 +4113,7 @@ static void build_init_function(void) {
     if (saw_main >= 0) {
         emit1(OP_CALL); emit32((uint32_t)saw_main);
         emit1(OP_CALLN); emit32((uint32_t)NAT_ERR_DIE); /* uncaught pending error -> exit 1 */
+        emit1(OP_POP); /* drop err_die()'s 0 result, keep main()'s return value */
     }
     emit1(OP_RET);
     g_out = NULL;

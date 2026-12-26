@@ -1,5 +1,16 @@
 # Changelog
 
+## v2.12.0
+
+补齐豆包对 Debian 版 Cyan 贪吃蛇报告里的 Cyan 平台三条硬限制，并修复进程退出码。
+
+- **C1 GC 水位可见、空闲页归还**：新增 `gc_stats()`（返回 `objects=… bytes=… limit=… pending=… collected=…`）与 `gc_trim()`；每次 GC 回收后自动调用 glibc `malloc_trim(0)`（macOS 为 `malloc_zone_pressure_relief`）把空闲堆页归还操作系统，小 GUI 程序不再长期保持高水位 RSS；`gc()` 返回本次回收对象数保持不变。
+- **C2 完整 UTF-8 / 中文文本渲染**：X11 后端优先 `dlopen("libXft.so.2")` 使用 Xft + fontconfig 渲染 UTF-8 文本（支持 `sans:lang=zh-cn:pixelsize=N` CJK 回退与抗锯齿，缺 Xft 时回退核心 X11 字体）；Windows 后端通过 `MultiByteToWideChar(CP_UTF8)` + `TextOutW` 输出 Unicode，`gui_text_ex` 使用 `CreateFontA("Microsoft YaHei")`；macOS 继续使用 `NSString stringWithUTF8String:` 并补齐字体/前景色属性；`gui_text_width` 改为 UTF-8 感知（ASCII `6*size` / 多字节字符 `12*size`）。
+- **C3 resize / focus 事件**：新增 `gui_resized()`、`gui_focused()`、`gui_focus_gained()`、`gui_focus_lost()`。X11 增加 `FocusChangeMask` 并处理 `FocusIn/FocusOut/ConfigureNotify`；Windows 处理 `WM_SETFOCUS/WM_KILLFOCUS/WM_SIZE`；macOS 轮询 `isKeyWindow` 与视图 `bounds`。所有查询在每帧 `gui_poll()` 时刷新，无显示环境安全返回 0。
+- **修复 main 返回值退出码**：`__init__` 在调用 `NAT_ERR_DIE` 后正确丢弃其 0 返回值并保留 `main()` 的返回值，VM / JIT / AOT 现在都按 `main` 低 8 位退出（`--version`/`--help`/未知参数等 CLI 退出码生效）。
+- `tools/cyan_lsp.py` 的 `serverInfo.version` 与 `tools/cyanrepl.py` 版本提示更新为 2.12.0。
+- 测试：`tests/cases/gui_full.cy` 覆盖 UTF-8 宽度、`gc_stats`/`gc_trim` 与 resize/focus 查询；总测试 105 项（含 `main()` 退出码检查），三后端逐字节一致。
+
 ## v2.11.0
 
 补齐 GUI 全部能力：从基础的窗口/矩形/文本扩展为完整的单窗口即时模式 GUI 工具集，三平台后端同步实现并保持 VM / JIT / AOT 逐字节一致。

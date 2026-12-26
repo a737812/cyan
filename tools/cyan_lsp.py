@@ -103,7 +103,7 @@ def main():
                     "completionProvider": {"triggerCharacters": [".", ":"]},
                     "hoverProvider": True,
                 },
-                "serverInfo": {"name": "cyan-lsp", "version": "2.7.0"},
+                "serverInfo": {"name": "cyan-lsp", "version": "2.12.0"},
             }})
         elif method == "initialized":
             pass

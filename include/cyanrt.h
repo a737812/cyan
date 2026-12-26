@@ -152,7 +152,13 @@ enum {
     NAT_GUI_ELLIPSE = 139,        /* gui_ellipse(cx, cy, rx, ry, color) -> 0 (filled) */
     NAT_GUI_ELLIPSE_LINE = 140,   /* gui_ellipse_line(cx, cy, rx, ry, color) -> 0 */
     NAT_GUI_TEXT_HEIGHT = 141,    /* gui_text_height(size) -> int */
-    NAT_COUNT = 142
+    NAT_GC_STATS = 142,           /* gc_stats() -> string ("objects=... bytes=... limit=... pending=... collected=...") */
+    NAT_GC_TRIM = 143,            /* gc_trim() -> int (return heap pages to the OS, 1 if trimmed) */
+    NAT_GUI_RESIZED = 144,        /* gui_resized() -> 1 if the window was resized this frame */
+    NAT_GUI_FOCUSED = 145,        /* gui_focused() -> 1 while the window has keyboard focus */
+    NAT_GUI_FOCUS_GAINED = 146,   /* gui_focus_gained() -> 1 if focus was gained this frame */
+    NAT_GUI_FOCUS_LOST = 147,     /* gui_focus_lost() -> 1 if focus was lost this frame */
+    NAT_COUNT = 148
 };
 
 /* Arity of each native, indexed by NAT_*. */

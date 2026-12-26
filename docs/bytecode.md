@@ -1,4 +1,4 @@
-# Cyan 字节码规范（CYB v13）
+# Cyan 字节码规范（CYB v14）
 
 Cyan 程序以 `.cyb` 文件分发，由 `cyanvm`（解释器 / JIT）执行，或由 `cyanaot` 翻译为原生可执行文件。
 本文档描述文件格式、指令集与运行时 ABI —— 它们共同构成 `1.0` 版的稳定接口。
@@ -21,7 +21,7 @@ Cyan 程序以 `.cyb` 文件分发，由 `cyanvm`（解释器 / JIT）执行，�
 ```
 偏移  大小  内容
 0     4     魔数 "CYAN"
-4     2     版本 = 13
+4     2     版本 = 14
 6     2     标志 = 0
 8     4     常量池数 nconst
 12    4     函数数 nfunc
@@ -35,7 +35,7 @@ Cyan 程序以 `.cyb` 文件分发，由 `cyanvm`（解释器 / JIT）执行，�
                [u32 nlines][u32 pc][u32 line] × nlines   （v2 行号表：pc 升序）
 ```
 
-加载器（`bytecode.c`）的校验：文件 ≥ 24 字节、魔数为 `CYAN`、版本为 13、`nconst/nfunc ≤ 100000`、
+加载器（`bytecode.c`）的校验：文件 ≥ 24 字节、魔数为 `CYAN`、版本为 14、`nconst/nfunc ≤ 100000`、
 `nglob ≤ 1000000`、`code_len ≤ 16 MiB`、`nlines ≤ code_len + 1`、entry 在范围内；任何越界都返回错误而不是崩溃。
 `cyanas` 生成的字节码行号表为空（`nlines = 0`）。运行时 trap 用行号表把当前 `pc` 映射为源码行号。
 
@@ -257,8 +257,14 @@ Cyan 程序以 `.cyb` 文件分发，由 `cyanvm`（解释器 / JIT）执行，�
 | 139 | `gui_ellipse` | 5 | 0（填充椭圆） |
 | 140 | `gui_ellipse_line` | 5 | 0 |
 | 141 | `gui_text_height` | 1 | int（`12 * size`） |
+| 142 | `gc_stats` | 0 | string（`objects=… bytes=… limit=… pending=… collected=…`） |
+| 143 | `gc_trim` | 0 | int（归还空闲堆页，成功 1） |
+| 144 | `gui_resized` | 0 | int（本帧尺寸变化 1） |
+| 145 | `gui_focused` | 0 | int（当前有键盘焦点 1） |
+| 146 | `gui_focus_gained` | 0 | int（本帧获得焦点 1） |
+| 147 | `gui_focus_lost` | 0 | int（本帧失去焦点 1） |
 
-参数个数由 `cyanrt_argc[142]`（`NAT_COUNT`）给出，解释器、JIT 与 AOT 读取同一张表。
+参数个数由 `cyanrt_argc[148]`（`NAT_COUNT`）给出，解释器、JIT 与 AOT 读取同一张表。
 调用约定：参数在栈上按从左到右排列（最左参数在栈较低处），返回值由运行时压栈。
 
 ## 5. 函数调用约定
@@ -284,7 +290,7 @@ Cyan 程序以 `.cyb` 文件分发，由 `cyanvm`（解释器 / JIT）执行，�
 
 ## 6. 版本与兼容性
 
-- 魔数 `CYAN` + 版本 13 的文件由 2.11 及之后所有工具互认（v2 增加行号表，v3 增加结构体/指针指令，v12 增加间接调用 `calli`，v13 扩展 GUI 原生函数表；原生辅助表扩到 142 项：50–63 浮点 / 64–78 list / 79–82 错误 / 83 struct 复制 / 84–90 FFI / 91–98 GUI 基础 / 99 err_die / 100 format / 101 str_set / 102 ffi_invoke / 103–110 map / 111–141 GUI 绘制·事件·剪贴板·控件）；
+- 魔数 `CYAN` + 版本 14 的文件由 2.12 及之后所有工具互认（v2 增加行号表，v3 增加结构体/指针指令，v12 增加间接调用 `calli`，v13 扩展 GUI 原生函数表，v14 增加 GC 水位/归还与 GUI resize/focus 查询；原生辅助表扩到 148 项：50–63 浮点 / 64–78 list / 79–82 错误 / 83 struct 复制 / 84–90 FFI / 91–98 GUI 基础 / 99 err_die / 100 format / 101 str_set / 102 ffi_invoke / 103–110 map / 111–141 GUI 绘制·事件·剪贴板·控件 / 142–143 GC 统计与归还 / 144–147 GUI resize/focus）；
   旧版本文件会被以 `unsupported version N` 拒绝。
 - 新增指令或改变原生函数编号需要提升版本号。
 - 前身 AetherRT 的 `AEBC` 字节码与本规范不兼容（加载器会明确拒绝）。

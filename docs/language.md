@@ -222,6 +222,10 @@ int main() {
 | `gui_set_title(str)` | int | 更新窗口标题 |
 | `gui_set_size(w, h)` | int | 调整客户区尺寸 |
 | `gui_fullscreen(on)` | int | 切换全屏（`on` 非 0 进入、0 退出） |
+| `gui_resized()` | int | 本帧窗口尺寸发生变化返回 1（`ConfigureNotify` / `WM_SIZE` / 视图 bounds 触发） |
+| `gui_focused()` | int | 窗口当前拥有键盘焦点返回 1 |
+| `gui_focus_gained()` | int | 本帧获得焦点返回 1 |
+| `gui_focus_lost()` | int | 本帧失去焦点返回 1 |
 | `gui_alert(title, msg)` | int | 原生消息框（Linux 下以后台分离方式弹出 `xmessage`/`zenity`，立即返回） |
 
 **输入事件**
@@ -259,7 +263,8 @@ int main() {
 
 - 运行时动态绑定系统库，编译期不需要系统头文件，VM / JIT / AOT 三后端行为一致：Linux/BSD/Android 经 `dlopen("libX11.so.6")` 绑定 X11（绘图、键鼠/滚轮/窗口缩放/关闭事件、X11 选区剪贴板、EWMH 全屏）；Windows 绑定 `user32.dll`/`gdi32.dll`/`kernel32.dll`（GDI 绘制、窗口消息键鼠事件、`MessageBoxA`、剪贴板）；macOS 通过动态 Objective-C 运行时绑定 Cocoa/AppKit（窗口、`NSView` 显示列表绘制、`NSEvent` 事件、`NSPasteboard` 剪贴板）以及 CoreFoundation 消息框。
 - 无显示环境（如未设置 `DISPLAY`）下 `gui_open` 返回 0，其余绘制与控件调用是空操作，查询函数返回 0 或 `""`，便于脚本与 CI 直接运行。
-- 文本绘制支持字号倍率（Linux 通过 X 核心字体按像素大小加载，Windows 通过 `CreateFontA`，macOS 通过 `NSFont systemFontOfSize:`）；宽度/高度查询可用于居中与布局计算。
+- 文本绘制完整支持 UTF-8（中文等任意 Unicode 文本）：Linux 通过 `dlopen("libXft.so.2")` 使用 Xft + fontconfig 渲染（含抗锯齿与 CJK 字体回退，缺少 Xft 时回退核心 X11 字体）；Windows 用 `MultiByteToWideChar(CP_UTF8)` + `TextOutW` 与 `CreateFontA("Microsoft YaHei")`；macOS 用 `NSString stringWithUTF8String:` + `NSFont`/前景色属性。`gui_text_ex` 的字号倍率在三平台均有效（Xft 像素字号 / `CreateFontA` / `NSFont systemFontOfSize:`），`gui_text_width` 按 UTF-8 码点估算（ASCII 每字节 `6 * size`，多字节字符 `12 * size`），与 `gui_text_height` 一起用于居中与布局。
+- 输入与窗口事件：X11 选择 `KeyPress/KeyRelease/ButtonPress/ButtonRelease/PointerMotion/Exposure/StructureNotify/FocusChange`；Windows 在窗口过程处理键盘、鼠标、滚轮、尺寸、焦点消息；macOS 轮询 `NSEvent` 并回送 `sendEvent:` 后查询 `isKeyWindow` 与视图 `bounds`。
 - 测试：`tests/cases/gui_api.cy`（无显示环境基础调用全部返回 0）与 `tests/cases/gui_full.cy`（覆盖全部新增绘制、输入、剪贴板、控件与窗口函数的无显示行为），以及可运行示例 `examples/gui_demo.cy`。
 
 ## 6. 赋值与自增
@@ -394,6 +399,8 @@ int main() {
 | `arg_count()` | int | 命令行参数个数（不含程序本身） |
 | `arg_get(i)` | string | 第 i 个命令行参数（越界返回空串） |
 | `gc()` | int | 立即触发一次垃圾回收，返回本次释放的对象数（字符串/数组自动回收，通常无需手动调用） |
+| `gc_stats()` | string | GC 水位统计：`objects=… bytes=… limit=… pending=… collected=…` |
+| `gc_trim()` | int | 主动把空闲堆页归还操作系统（glibc `malloc_trim` / macOS `malloc_zone_pressure_relief`），成功调用返回 1 |
 | `arr_sort(a)` | int | 原地升序排序整数数组（Shell 排序），返回 0 |
 | `str_sort(a)` | int | 原地按字节字典序排序 `strings` 字符串数组，返回 0 |
 | `list_dir(path)` | strings | 列出目录条目名（不含 `.` 与 `..`）；打开失败返回空数组 |
@@ -417,7 +424,9 @@ int main() {
   JIT 帧直接放在原生栈上（带序言深度检查），AOT 程序按最坏帧大小自动下调上限，因此三个后端都是干净地 trap 而不会段错误。
 - 字符串是共享可变缓冲区，字符串与数组由运行时 **mark/sweep GC 自动回收**：
   在 `OP_NEWARR` / 函数调用返回等安全点检查分配压力（初始阈值 8 MiB，按存活量自适应），
-  也可显式调用 `gc()` 立即回收。对象地址稳定（不移动、无终结器）。解释器登记**精确根**
+  也可显式调用 `gc()` 立即回收；每次回收后运行时自动调用 `malloc_trim`（glibc）或
+  `malloc_zone_pressure_relief`（macOS）把空闲页归还系统，`gc_stats()` 可查看对象数/字节数/阈值/
+  累计回收数，`gc_trim()` 可再次主动归还。对象地址稳定（不移动、无终结器）。解释器登记**精确根**
   （每帧只扫描前 `nlocals` 个局部槽位与前 `sp` 个求值栈槽位）；JIT（原生栈帧）与 AOT 另外
   保守扫描机器栈与 callee-saved 寄存器，因此可能把栈上残留的旧句柄晚一点回收，直到该槽被覆盖。
   `+=` 的原地追加使循环拼接为摊还 O(1)，不再 O(n²)。字符串字面量存放在常量池且**只读**：

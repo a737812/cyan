@@ -61,11 +61,11 @@ int main() {
 结构体（嵌套、按值拷贝、结构体数组、字段 `+=`/`++`）、指针与 `&`/`*`、`const`/`enum`/`static`、
 `namespace`（可嵌套）、`switch`、`for/while/do`、`break/continue`、`try/catch/throw`、
 `format`、函数指针（`ret (*fp)(args)`、`&fn`、间接调用）、可变参数 FFI（`ffi_open/ffi_sym/ffi_call/ffi_invoke`）、
-GUI（`gui_open/close/poll/width/height/set_title/set_size/fullscreen/alert`、`gui_clear/pixel/rect/rect_line/line/circle/circle_line/ellipse/ellipse_line/triangle/text/text_ex/text_width/text_height/flush`、`gui_mouse_*/gui_key*/gui_clipboard_*` 与 `gui_button/gui_checkbox/gui_slider/gui_input`）、字符串下标读写、常量折叠与数组初始化器。
+GUI（`gui_open/close/poll/width/height/set_title/set_size/fullscreen/resized/focused/focus_gained/focus_lost/alert`、`gui_clear/pixel/rect/rect_line/line/circle/circle_line/ellipse/ellipse_line/triangle/text/text_ex/text_width/text_height/flush`、`gui_mouse_*/gui_key*/gui_clipboard_*` 与 `gui_button/gui_checkbox/gui_slider/gui_input`）、字符串下标读写、常量折叠与数组初始化器。
 
 ## 4. 内存与运行时
 
-- 保守标记/清除 GC，字符串、数组、list、map、结构体对象自动回收；`gc()` 可显式触发。
+- 保守标记/清除 GC，字符串、数组、list、map、结构体对象自动回收；`gc()` 可显式触发，`gc_stats()` 查看 GC 水位，`gc_trim()` 把空闲堆页归还系统。
 - 字符串 `+=` 原地追加（摊还 O(1)）；字符串字面量只读，首次追加自动复制。
 - 运行时错误（越界、除零、栈溢出等）打印 `cyan: runtime error: …` 并以 70 退出；未捕获的 `throw` 以 1 退出。
 
