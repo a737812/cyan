@@ -257,12 +257,12 @@ fi
 # ---- process exit status follows main()'s low 8 bits on every backend ----
 T="$TMP/exitcode"; mkdir -p "$T"
 printf 'int main() { print("ok"); return 7; }\n' > "$T/m.cy"
-if "$BIN/cyanc" "$T/m.cy" -I "$ROOT/lib/std" -o "$T/m.cyb" >/dev/null 2>&1; then
-    if "$BIN/cyanvm" "$T/m.cyb" >/dev/null 2>&1; then rc_vm=0; else rc_vm=$?; fi
+if $RUN "$BIN/cyanc" "$T/m.cy" -I "$ROOT/lib/std" -o "$T/m.cyb" >/dev/null 2>&1; then
+    if $RUN "$BIN/cyanvm" "$T/m.cyb" >/dev/null 2>&1; then rc_vm=0; else rc_vm=$?; fi
     rc_aot=7
     if [ "$HAVE_AOT" = 1 ]; then
-        if "$BIN/cyanaot" "$T/m.cyb" -o "$T/m.bin" >/dev/null 2>&1; then
-            if "$T/m.bin" >/dev/null 2>&1; then rc_aot=0; else rc_aot=$?; fi
+        if $RUN "$BIN/cyanaot" "$T/m.cyb" -o "$T/m.bin" >/dev/null 2>&1; then
+            if $RUN "$T/m.bin" >/dev/null 2>&1; then rc_aot=0; else rc_aot=$?; fi
         else
             rc_aot=99
         fi
